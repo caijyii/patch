@@ -71,11 +71,20 @@ extension ImageToolsOCRController {
             catch { failures += 1; print("FAIL: \(name): \(error)") }
             fflush(stdout)
         }
+        @MainActor func hoverEvent(_ type: NSEvent.EventType, in panel: NSWindow, at location: NSPoint = .zero) -> NSEvent {
+            NSEvent.enterExitEvent(with: type, location: location, modifierFlags: [], timestamp: 0,
+                                   windowNumber: panel.windowNumber, context: nil, eventNumber: 1,
+                                   trackingNumber: 0, userData: nil)!
+        }
         let store = PreferencesStore(storage: MemoryPreferencesStorage())
         let source = whitePinFixture()
-        let first = ImageToolsPinController(image: source, preferences: store)
-        let second = ImageToolsPinController(image: source, preferences: store)
-        let text = ImageToolsPinController(text: "公开焦点测试", preferences: store)
+        // Keep pixel probes on integral coordinates and the actual pointer away from synthetic hover events.
+        let screen = NSScreen.main!.visibleFrame
+        let left = NSEvent.mouseLocation.x > screen.midX
+        let anchor = CGPoint(x: round(left ? screen.minX + 32 : screen.maxX - 410), y: round(screen.midY))
+        let first = ImageToolsPinController(image: source, preferences: store, anchor: anchor)
+        let second = ImageToolsPinController(image: source, preferences: store, anchor: anchor)
+        let text = ImageToolsPinController(text: "公开焦点测试", preferences: store, anchor: anchor)
         var copied = false
         let ocr = ImageToolsOCRController(writeClipboard: { text in copied = text == "公开测试文字"; return copied })
         defer { first.close(); second.close(); text.close(); ocr.close() }
@@ -95,6 +104,66 @@ extension ImageToolsOCRController {
             }
             try require(ImageToolsCanvas(image: source).needsPanelToBecomeKey, "Annotation canvas cannot request nonactivating key focus")
         }
+        await check("hover brings the pin, toolbar and hints forward, preserves focus and restores the stack") {
+            guard let textWindow = text.window, let textHUD = text.nativeHUD else { throw PinUIFailure(description: "Missing hover fixture") }
+            textWindow.orderFrontRegardless()
+            let previousFrame = secondWindow.frame
+            defer {
+                textWindow.orderOut(nil); secondWindow.orderOut(nil)
+                secondWindow.setFrame(previousFrame, display: false)
+            }
+            // Put another pin above the text pin, covering the toolbar's intended position.
+            secondWindow.setFrameOrigin(CGPoint(x: textHUD.frame.midX - 30, y: textHUD.frame.midY - 30))
+            secondWindow.orderFrontRegardless()
+            await settle()
+            let initialKey = NSApp.keyWindow
+            let frontmost = NSWorkspace.shared.frontmostApplication?.processIdentifier
+            @MainActor func inFront(_ front: NSWindow, of back: NSWindow) -> Bool {
+                let numbers = NSWindow.windowNumbers(options: [])?.map { $0.intValue } ?? []
+                guard let f = numbers.firstIndex(of: front.windowNumber),
+                      let b = numbers.firstIndex(of: back.windowNumber) else { return false }
+                return f < b
+            }
+            try require(inFront(secondWindow, of: textWindow), "Fixture pin must start above the hover target")
+            text.mouseEntered(with: hoverEvent(.mouseEntered, in: textWindow))
+            try require(inFront(textHUD, of: textWindow) && inFront(textWindow, of: secondWindow)
+                        && !text.nativeSelected, "Hover must bring the whole pin forward without selecting it")
+            guard let body = text.nativeTextView, let bodyHelp = body.patchHoverHint else {
+                throw PinUIFailure(description: "Missing text pin gesture hint")
+            }
+            ActionHoverHint.shared.schedule(for: body, text: bodyHelp, immediately: true)
+            guard let bodyHint = textWindow.childWindows?.first(where: { $0.contentView?.identifier?.rawValue == "patch.action-hint" }) else {
+                throw PinUIFailure(description: "Missing visible body hint")
+            }
+            try require(inFront(bodyHint, of: secondWindow) && !bodyHint.frame.intersects(textHUD.frame),
+                        "The body hint must clear both the other pin and its own toolbar")
+            ActionHoverHint.shared.dismiss(for: body)
+            text.mouseExited(with: hoverEvent(.mouseExited, in: textWindow))
+            let gap = NSPoint(x: textWindow.frame.midX, y: (textWindow.frame.minY + textHUD.frame.maxY) / 2)
+            let gapLocation = secondWindow.convertPoint(fromScreen: gap)
+            second.mouseEntered(with: hoverEvent(.mouseEntered, in: secondWindow, at: gapLocation))
+            try require(inFront(textWindow, of: secondWindow), "The pin under the toolbar gap intercepted the crossing")
+            second.mouseExited(with: hoverEvent(.mouseExited, in: secondWindow, at: gapLocation))
+            text.mouseEntered(with: hoverEvent(.mouseEntered, in: textHUD))
+            guard let paste = text.nativeButtons.first(where: { $0.title == "复制并粘贴" }) else {
+                throw PinUIFailure(description: "Missing Copy and Paste button")
+            }
+            try require(paste.imagePosition == .imageOnly && paste.image != nil, "Paste must remain an icon-only action")
+            paste.mouseEntered(with: hoverEvent(.mouseEntered, in: textHUD))
+            try await Task.sleep(nanoseconds: 450_000_000)
+            let hint = textHUD.childWindows?.first { $0.contentView?.identifier?.rawValue == "pin.action-hint" }
+            let label = hint?.contentView?.subviews.compactMap { $0 as? NSTextField }.first
+            try require(label?.stringValue == L("复制并粘贴到当前输入位置") && hint?.isVisible == true
+                        && hint.map { inFront($0, of: textHUD) } == true && inFront(textWindow, of: secondWindow)
+                        && hint?.ignoresMouseEvents == true && NSApp.keyWindow === initialKey && NSWorkspace.shared.frontmostApplication?.processIdentifier == frontmost,
+                        "The hover hint must explain the paste destination without taking focus")
+            paste.mouseExited(with: hoverEvent(.mouseExited, in: textHUD))
+            try require(hint?.isVisible == false, "The paste hint remained visible after pointer exit")
+            text.mouseExited(with: hoverEvent(.mouseExited, in: textHUD))
+            try await Task.sleep(nanoseconds: 320_000_000)
+            try require(inFront(secondWindow, of: textWindow) && !textHUD.isVisible,
+                        "Leaving the toolbar must restore the previous pin order")
+        }
         firstWindow.orderFrontRegardless()
         NSApp.activate(ignoringOtherApps: true)
         firstWindow.makeKey()
@@ -110,7 +179,7 @@ extension ImageToolsOCRController {
                 try require(first.nativeSelected && first.nativeHUD?.isVisible == true, "Selected pin has no visible HUD")
                 guard let hud = first.nativeHUD else { throw PinUIFailure(description: "Missing HUD") }
                 try require(!hud.canBecomeKey && !hud.canBecomeMain && hud.styleMask.contains(.nonactivatingPanel), "HUD steals key-window focus")
-                try require(first.nativeButtons.map(\.title) == ["标注", "提取文字", "复制图片", "保存 PNG", "关闭贴图"], "Unexpected selected-pin action set")
+                try require(first.nativeButtons.map(\.title) == ["标注", "提取文字", "复制图片", "复制并粘贴", "保存 PNG", "关闭贴图"], "Unexpected selected-pin action set")
                 var received = false
                 first.onOCR = { _ in received = true }
                 first.nativeButtons.first(where: { $0.title == "提取文字" })?.performClick(nil)
@@ -218,6 +287,17 @@ extension ImageToolsOCRController {
                 throw PinUIFailure(description: "Missing text pin")
             }
             textWindow.orderFrontRegardless()
+            guard let textHUD = text.nativeHUD else { throw PinUIFailure(description: "Missing text HUD") }
+            text.mouseEntered(with: hoverEvent(.mouseEntered, in: textWindow))
+            try require(textHUD.isVisible && !textWindow.isKeyWindow && hostRemainsFrontmost(),
+                        "Hover must show actions while leaving the host's keyboard focus alone")
+            text.mouseExited(with: hoverEvent(.mouseExited, in: textWindow))
+            text.mouseEntered(with: hoverEvent(.mouseEntered, in: textHUD))
+            try await Task.sleep(nanoseconds: 350_000_000)
+            try require(textHUD.isVisible && !textHUD.isKeyWindow, "Crossing to the toolbar lost hover or focus")
+            text.mouseExited(with: hoverEvent(.mouseExited, in: textHUD))
+            try await Task.sleep(nanoseconds: 350_000_000)
+            try require(!textHUD.isVisible && hostRemainsFrontmost(), "Leaving hover: toolbar visible \(textHUD.isVisible), host frontmost \(hostRemainsFrontmost())")
             text.focusTextIfNeeded()
             await settle(); await settle()
             // NSApplication can report local activation when its nonactivating
@@ -241,6 +321,8 @@ extension ImageToolsOCRController {
             try require(hostRemainsFrontmost() && firstWindow.isKeyWindow && first.nativeHUD?.isVisible == true
                         && text.nativeHUD?.isVisible == false,
                         "Programmatic image focus activates the app or leaves the previous toolbar visible")
+            try require(!textView.isEditable && textView.string == "公开焦点测试 OK",
+                        "Leaving the text pin must preserve edits and exit editing")
             first.nativeButtons.first(where: { $0.title == "标注" })?.performClick(nil)
             await settle(); await settle()
             guard let canvas = first.nativeCanvas else { throw PinUIFailure(description: "Annotation did not open") }
@@ -296,6 +378,85 @@ extension ImageToolsOCRController {
             }
             ocr.nativeCopyAndClose()
             try require(copied && !ocrWindow.isVisible, "Copy success did not close OCR")
+        }
+        await check("image and text gesture hints stay near the pointer and clear of the visible hover toolbar") {
+            let bottom = NSPoint(x: anchor.x, y: screen.minY + 1)
+            let fixtures = [ImageToolsPinController(text: "贴图提示", preferences: store, anchor: anchor),
+                            ImageToolsPinController(image: source, preferences: store, anchor: anchor),
+                            ImageToolsPinController(text: "屏幕边缘", preferences: store, anchor: bottom)]
+            defer { fixtures.forEach { $0.close() } }
+            for pin in fixtures {
+                guard let window = pin.window, let hud = pin.nativeHUD,
+                      let body = pin.nativeDragView ?? pin.nativeTextView,
+                      let tracker = body.trackingAreas.compactMap(\.owner).first(where: {
+                          String(describing: type(of: $0)).contains("HoverHintTracking")
+                      }) as? NSObject else { throw PinUIFailure(description: "Missing body hint tracking") }
+                window.orderFrontRegardless()
+                defer { window.orderOut(nil) }
+                await settle()
+                let location = NSPoint(x: window.frame.width / 2, y: window.frame.minY <= screen.minY + 1 ? window.frame.height / 2 : 6)
+                let enter = hoverEvent(.mouseEntered, in: window, at: location)
+                pin.mouseEntered(with: enter)
+                let exit = hoverEvent(.mouseExited, in: window, at: location)
+                _ = tracker.perform(NSSelectorFromString("mouseExited:"), with: exit)
+                _ = tracker.perform(NSSelectorFromString("mouseEntered:"), with: enter)
+                try require(ActionHoverHint.shared.isActive(for: body), "Pointer entry did not schedule the gesture hint")
+                // Check geometry in this event turn, before unrelated desktop focus changes.
+                // The shared hint's hover delay is exercised by the toolbar and history checks.
+                ActionHoverHint.shared.schedule(for: body, text: body.patchHoverHint!, immediately: true)
+                guard let hint = window.childWindows?.first(where: { $0.contentView?.identifier?.rawValue == "patch.action-hint" }) else {
+                    throw PinUIFailure(description: "Missing gesture hint for \(body.patchHoverHint ?? "")")
+                }
+                let cursor = window.convertPoint(toScreen: location)
+                try require(hud.isVisible && hint.isVisible && screen.contains(hint.frame) && !hud.frame.intersects(hint.frame)
+                            && hint.frame.insetBy(dx: -24, dy: -24).contains(cursor),
+                            "Gesture hint \(hint.frame) for cursor \(cursor) overlaps or is displaced from toolbar \(hud.frame)")
+                _ = tracker.perform(NSSelectorFromString("mouseExited:"), with: exit)
+                pin.mouseExited(with: exit)
+            }
+        }
+        await check("switching hover restores overlapping pins, and a body click keeps the new order") {
+            let back = ImageToolsPinController(text: "底层", preferences: store, anchor: anchor)
+            let middle = ImageToolsPinController(image: source, preferences: store, anchor: anchor, batchIndex: 1)
+            let front = ImageToolsPinController(image: source, preferences: store, anchor: anchor, batchIndex: 2)
+            defer { back.close(); middle.close(); front.close() }
+            let windows = [back.window!, middle.window!, front.window!]
+            let ids = windows.map(\.windowNumber)
+            @MainActor func order() -> [Int] {
+                (NSWindow.windowNumbers(options: []) ?? []).map(\.intValue).filter(ids.contains)
+            }
+            for window in windows { window.orderFrontRegardless() }
+            let original = Array(ids.reversed())
+            try require(order() == original, "Missing three-pin stack")
+            back.mouseEntered(with: hoverEvent(.mouseEntered, in: windows[0]))
+            back.mouseExited(with: hoverEvent(.mouseExited, in: windows[0]))
+            middle.mouseEntered(with: hoverEvent(.mouseEntered, in: windows[1], at: NSPoint(x: 12, y: 12)))
+            try require(order() == [ids[1], ids[2], ids[0]], "Switching hover saved an already promoted order")
+            var receivedOCR = false
+            middle.onOCR = { _ in receivedOCR = true }
+            middle.nativeButtons.first { $0.title == "提取文字" }?.performClick(nil)
+            try require(receivedOCR, "The temporarily raised toolbar did not receive its action")
+            middle.mouseExited(with: hoverEvent(.mouseExited, in: windows[1]))
+            try await Task.sleep(nanoseconds: 320_000_000)
+            try require(order() == original, "The previous pin order was lost during a rapid hover switch")
+            back.mouseEntered(with: hoverEvent(.mouseEntered, in: windows[0]))
+            windows[1].orderOut(nil)
+            back.mouseExited(with: hoverEvent(.mouseExited, in: windows[0]))
+            try await Task.sleep(nanoseconds: 320_000_000)
+            try require(order() == [ids[2], ids[0]], "Hiding a neighbour prevented restoration")
+            back.mouseEntered(with: hoverEvent(.mouseEntered, in: windows[0]))
+            let body = back.nativeTextView!
+            let location = body.convert(NSPoint(x: 10, y: 10), to: nil)
+            for type in [NSEvent.EventType.leftMouseDown, .leftMouseUp] {
+                let click = NSEvent.mouseEvent(with: type, location: location, modifierFlags: [], timestamp: 0,
+                    windowNumber: windows[0].windowNumber, context: nil, eventNumber: 1, clickCount: 1, pressure: 1)!
+                if type == .leftMouseDown { body.mouseDown(with: click) } else { body.mouseUp(with: click) }
+            }
+            try require(back.nativeSelected, "Clicking the body must select the pin")
+            back.mouseExited(with: hoverEvent(.mouseExited, in: windows[0]))
+            try await Task.sleep(nanoseconds: 320_000_000)
+            try require(order() == [ids[0], ids[2]],
+                        "The clicked pin lost its order after exit: expected \([ids[0], ids[2]]), got \(order())")
         }
         first.close(); second.close(); text.close(); ocr.close()
         print("COMPLETE: pin native UI verification: \(passed) PASS, \(skipped) SKIP, \(failures) FAIL")

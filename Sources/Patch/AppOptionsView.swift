@@ -124,7 +124,7 @@ final class AppOptionsView: NSView {
         capturePagesControl.identifier = NSUserInterfaceItemIdentifier("options.capture-pages")
         capturePagesLabel.identifier = NSUserInterfaceItemIdentifier("options.capture-pages-label")
         capturePagesControl.setAccessibilityLabel(capturePagesLabel.stringValue)
-        capturePagesControl.toolTip = L("截图结束后自动恢复页面；桌面贴图由独立开关控制。")
+        capturePagesControl.patchHoverHint = L("截图结束后自动恢复页面；桌面贴图由独立开关控制。")
         hideRecordingPinsControl.target = self; hideRecordingPinsControl.action = #selector(hideRecordingPinsChanged)
         hideRecordingPinsControl.identifier = NSUserInterfaceItemIdentifier("options.hide-recording-pins")
         hideRecordingPinsLabel.identifier = NSUserInterfaceItemIdentifier("options.hide-recording-pins-label")

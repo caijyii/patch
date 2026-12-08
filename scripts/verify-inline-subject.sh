@@ -13,7 +13,7 @@ cat Sources/Patch/RegionSelector.swift Sources/Patch/InlineSubjectSelection.swif
     scripts/verify-inline-subject.swift > "$inline_work/InlineSubjectVerification.swift"
 xcrun swiftc -parse-as-library -swift-version 5 -sdk "$screenleaf_sdk" \
     -module-cache-path "$screenleaf_cache" -target "$(uname -m)-apple-macosx15.0" \
-    Sources/Patch/CaptureRegion.swift Sources/Patch/SelectionGeometry.swift \
+    Sources/Patch/HoverHint.swift Sources/Patch/CaptureRegion.swift Sources/Patch/SelectionGeometry.swift \
     Sources/Patch/ScrollEventRouting.swift Sources/Patch/ImageTools.swift \
     Sources/Patch/SubjectExtraction.swift Sources/Patch/SubjectSelection.swift \
     Sources/Patch/Localization.swift Sources/Patch/WindowTitle.swift Sources/Patch/WindowActivation.swift Sources/Patch/HomeSeason.swift Sources/Patch/WindowAmbientBackground.swift Sources/Patch/Preferences.swift Sources/Patch/AnnotationControls.swift \

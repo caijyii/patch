@@ -41,12 +41,13 @@ final class ImageToolsCoordinator {
     }
 
     func pinImage(_ image: CGImage, pixelScale: CGFloat? = nil, recordsHistory: Bool = true,
-                  anchor: NSPoint? = nil, batchIndex: Int = 0) {
+                  anchor: NSPoint? = nil, batchIndex: Int = 0, editing: Bool = false) {
         let point = anchor ?? NSEvent.mouseLocation
         if recordsHistory { ImageToolsUI.onCompletedImage?(image, pixelScale) }
         let controller = ImageToolsPinController(image: image, pixelScale: pixelScale, anchor: point, batchIndex: batchIndex)
         controller.onOCR = { [weak self] image in self?.recognize(image) }
         addPin(controller)
+        if editing { controller.annotateImage() }
     }
 
     func showSubjectSelection(_ image: CGImage, pixelScale: CGFloat? = nil) {
@@ -121,7 +122,8 @@ final class ImageToolsCoordinator {
         if !visible.isEmpty {
             // Remember only this hide operation, in front-to-back order. Older
             // hidden groups must not join a later restore operation.
-            lastHiddenPinIDs = NSApp.orderedWindows.compactMap { window in
+            ImageToolsPinController.endCurrentHover()
+            lastHiddenPinIDs = ImageToolsPinController.orderedPinWindows.compactMap { window in
                 visible.first { $0.value.window === window }?.key
             }
             lastHiddenPinIDs += visible.keys.filter { !lastHiddenPinIDs.contains($0) }
@@ -1595,8 +1597,14 @@ private enum ImageToolsPinGestureDiagnostics {
     }
 }
 
-private final class ImageToolsPinPanel: NSPanel, CapturePinWindow {
+private final class ImageToolsPinPanel: NSPanel, CapturePinWindow, HoverHintObstacleProviding {
+    weak var hoverHintObstacle: NSWindow?
     var onKeyEquivalent: ((NSEvent) -> Bool)?
+    var onOrderOut: (() -> Void)?
+    override func orderOut(_ sender: Any?) {
+        onOrderOut?()
+        super.orderOut(sender)
+    }
     var diagnosesImageGestures = false
     override var canBecomeKey: Bool { true }
     override var canBecomeMain: Bool { false }
@@ -1631,7 +1639,7 @@ private final class ImageToolsPinImageView: NSView {
         self.image = image
         imageRect = CGRect(origin: .zero, size: size)
         super.init(frame: CGRect(origin: .zero, size: size))
-        toolTip = L("拖动移动 · 滚轮缩放 · 单击后捏合缩放 · 右键操作")
+        patchHoverHint = L("拖动移动 · 滚轮缩放 · 单击后捏合缩放 · 右键操作")
     }
     required init?(coder: NSCoder) { fatalError("init(coder:) is not supported") }
     override func draw(_ dirtyRect: NSRect) {
@@ -1786,7 +1794,15 @@ private final class ImageToolsPinSelectionOutline: NSView {
 }
 
 @MainActor
-private final class ImageToolsPinHUDPanel: NSPanel {
+private final class ImageToolsPinHUDButton: SelectionButton {
+    override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
+}
+
+private final class ImageToolsPinHUDPanel: NSPanel, PinActionHintWindow {
+    override func orderOut(_ sender: Any?) {
+        ActionHoverHint.shared.dismiss(in: self)
+        super.orderOut(sender)
+    }
     override var canBecomeKey: Bool { false }
     override var canBecomeMain: Bool { false }
 }
@@ -1803,7 +1819,10 @@ private final class ImageToolsPinDragHandle: NSView {
         symbol?.withSymbolConfiguration(.init(paletteColors: [ToolbarPalette.secondaryInk]))?.draw(
             in: CGRect(x: bounds.midX - 8, y: bounds.midY - 8, width: 16, height: 16))
     }
-    override func mouseDown(with event: NSEvent) { onMouseDown?(event) }
+    override func mouseDown(with event: NSEvent) {
+        ActionHoverHint.shared.dismiss(for: self)
+        onMouseDown?(event)
+    }
     override func mouseDragged(with event: NSEvent) { onMouseDragged?(event) }
     override func mouseUp(with event: NSEvent) { onMouseUp?(event) }
     override func resetCursorRects() { addCursorRect(bounds, cursor: .openHand) }
@@ -1923,6 +1942,15 @@ private final class ImageToolsPinController: NSWindowController, NSWindowDelegat
     private let toolbar = SelectionToolbar(blendingMode: .behindWindow)
     private var hud: ImageToolsPinHUDPanel?
     private var selected = false
+    private var showsSelectionHUD = false
+    private var hoveredWindows = Set<Int>()
+    private var hoverTransition: DispatchWorkItem?
+    private var windowsAboveBeforeHover: [NSWindow] = []
+    private static weak var hoveredPin: ImageToolsPinController?
+    private static let toolbarCrossingDelay: TimeInterval = 0.25
+    private var editingClickMonitor: Any?
+    private var pasteNotice: NSTextField?
+    private var dismissNotice: DispatchWorkItem?
     private static weak var selectedPin: ImageToolsPinController?
     private var dragOrigin: (point: CGPoint, frame: CGRect)?
     private var imageView: ImageToolsPinImageView?
@@ -2041,11 +2069,11 @@ private final class ImageToolsPinController: NSWindowController, NSWindowDelegat
         view.textStorage?.addAttribute(.paragraphStyle, value: paragraph, range: NSRange(location: 0, length: (text as NSString).length))
         view.typingAttributes[.paragraphStyle] = paragraph
         view.delegate = self
-        view.toolTip = L("拖动移动 · 双击编辑文字 · 滚轮或捏合缩放")
+        view.patchHoverHint = L("拖动移动 · 双击编辑文字 · 滚轮或捏合缩放")
         view.onBeginEditing = { [weak self] in self?.setTextEditing(true) }
         view.onMenu = { [weak self] in self?.contextMenu() ?? NSMenu() }
         view.onZoom = { [weak self] factor, point in self?.changeScale(by: factor, anchoredAt: point) }
-        view.onSelect = { [weak self] in self?.selectPin() }
+        view.onSelect = { [weak self] in self?.selectPin(keepHoverOrder: true) }
         view.onMouseDown = { [weak self] in self?.beginMoving(with: $0) }
         view.onMouseDragged = { [weak self] in self?.continueMoving(with: $0) }
         view.onMouseUp = { [weak self] in self?.endMoving(with: $0) }
@@ -2087,6 +2115,7 @@ private final class ImageToolsPinController: NSWindowController, NSWindowDelegat
         panel.minSize = CGSize(width: 60, height: 52)
         super.init(window: panel)
         panel.delegate = self
+        panel.onOrderOut = { [weak self] in self?.hideHUD() }
         scroll.hasHorizontalScroller = true; scroll.hasVerticalScroller = true
         scroll.autohidesScrollers = true; scroll.scrollerStyle = .overlay
         scroll.drawsBackground = false
@@ -2160,13 +2189,13 @@ private final class ImageToolsPinController: NSWindowController, NSWindowDelegat
     private func configureHUD() {
         toolbar.onDisplayMetricsChanged = { [weak self] in self?.layoutHUD() }
         let handle = ImageToolsPinDragHandle()
-        handle.toolTip = L("拖动移动贴图")
+        handle.patchHoverHint = L("拖动移动贴图")
         handle.setAccessibilityLabel(L("移动贴图"))
         handle.onMouseDown = { [weak self] in self?.beginMoving(with: $0) }
         handle.onMouseDragged = { [weak self] in self?.continueMoving(with: $0) }
         handle.onMouseUp = { [weak self] in self?.endMoving(with: $0) }
         func button(_ title: String, _ symbol: String, _ action: @escaping () -> Void) -> NSButton {
-            let button = SelectionButton(title, symbol: symbol, action: action)
+            let button = ImageToolsPinHUDButton(title, symbol: symbol, action: action)
             button.imagePosition = .imageOnly
             return button
         }
@@ -2213,6 +2242,11 @@ private final class ImageToolsPinController: NSWindowController, NSWindowDelegat
             row.append(button(L("提取文字"), "text.viewfinder") { [weak self] in self?.ocrImage() })
         }
         row.append(button(imageView != nil ? L("复制图片") : L("复制文字"), "doc.on.doc") { [weak self] in self?.copyContent() })
+        if textView?.isMoving != false {
+            let paste = button(L("复制并粘贴"), "doc.on.clipboard") { [weak self] in self?.copyAndPaste() }
+            paste.toolTip = L("复制并粘贴到当前输入位置")
+            row.append(paste)
+        }
         if imageView != nil {
             let save = button(L("保存 PNG"), "square.and.arrow.down") { [weak self] in self?.saveImage() }
             save.toolTip = L("保存 PNG（⌘S）")
@@ -2228,6 +2262,7 @@ private final class ImageToolsPinController: NSWindowController, NSWindowDelegat
         if let textCompletion { row.append(textCompletion) }
         toolbar.trailingActions = textCompletion == nil ? [] : Array(row.suffix(2))
         toolbar.rows = [row] + (textFormattingRow.isEmpty ? [] : [textFormattingRow])
+        if let pasteNotice { toolbar.rows.append([pasteNotice]) }
         refreshTextStyleControls()
         if hud != nil { layoutHUD(); return }
         let panel = ImageToolsPinHUDPanel(contentRect: .zero, styleMask: [.borderless, .nonactivatingPanel],
@@ -2239,9 +2274,101 @@ private final class ImageToolsPinController: NSWindowController, NSWindowDelegat
         panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .canJoinAllApplications]
         panel.contentView = toolbar
         hud = panel
+        (window as? ImageToolsPinPanel)?.hoverHintObstacle = panel
+        for view in [surface as NSView, toolbar] {
+            view.addTrackingArea(NSTrackingArea(rect: .zero, options: [.mouseEnteredAndExited, .activeAlways, .inVisibleRect],
+                                                owner: self, userInfo: nil))
+        }
         layoutHUD()
     }
-    private func selectPin() {
+    fileprivate static var orderedPinWindows: [NSWindow] {
+        (NSWindow.windowNumbers(options: []) ?? []).compactMap { number in
+            guard let window = NSApp.window(withWindowNumber: number.intValue), window.isVisible,
+                  window is ImageToolsPinPanel || window is ImageToolsPinHUDPanel else { return nil }
+            return window
+        }
+    }
+
+    fileprivate static func endCurrentHover() {
+        guard let pin = hoveredPin else { return }
+        pin.endHover()
+        pin.layoutHUD()
+    }
+
+    private func beginHover() {
+        guard let window, window.isVisible, inlineEditor == nil, !hoveredWindows.isEmpty else { return }
+        if Self.hoveredPin !== self {
+            Self.endCurrentHover()
+            Self.hoveredPin = self
+            let ordered = Self.orderedPinWindows
+            if let index = ordered.firstIndex(of: window) {
+                windowsAboveBeforeHover = ordered[..<index].filter { $0 !== hud }
+                if let front = windowsAboveBeforeHover.first {
+                    window.order(.above, relativeTo: front.windowNumber)
+                }
+            }
+        }
+        layoutHUD()
+    }
+
+    private func endHover() {
+        hoverTransition?.cancel()
+        hoveredWindows.removeAll()
+        showsSelectionHUD = false
+        if let window { ActionHoverHint.shared.dismiss(in: window) }
+        if let hud { ActionHoverHint.shared.dismiss(in: hud) }
+        guard Self.hoveredPin === self else { return }
+        Self.hoveredPin = nil
+        // Restore below the nearest surviving neighbour, even if another pin closed.
+        if let window, window.isVisible, let above = windowsAboveBeforeHover.last(where: { $0.isVisible }) {
+            window.order(.below, relativeTo: above.windowNumber)
+        }
+        windowsAboveBeforeHover.removeAll()
+    }
+
+    private func isInToolbarGap(_ point: CGPoint) -> Bool {
+        guard let window, let hud, hud.isVisible else { return false }
+        return !window.frame.contains(point) && !hud.frame.contains(point)
+            && window.frame.insetBy(dx: -8, dy: -8).contains(point) && hud.frame.insetBy(dx: -8, dy: -8).contains(point)
+    }
+
+    override func mouseEntered(with event: NSEvent) {
+        guard inlineEditor == nil, window?.isVisible == true else { return }
+        hoverTransition?.cancel()
+        hoveredWindows.insert(event.windowNumber)
+        // Another pin may occupy the gap on the way from the current pin to its toolbar.
+        if let previous = Self.hoveredPin, previous !== self, let point = screenPoint(for: event),
+           previous.isInToolbarGap(point) {
+            let work = DispatchWorkItem { [weak self] in self?.beginHover() }
+            hoverTransition = work
+            DispatchQueue.main.asyncAfter(deadline: .now() + Self.toolbarCrossingDelay, execute: work)
+        } else { beginHover() }
+    }
+
+    override func mouseExited(with event: NSEvent) {
+        guard hoveredWindows.remove(event.windowNumber) != nil, hoveredWindows.isEmpty else { return }
+        hoverTransition?.cancel()
+        // Allow the pointer to cross the small gap to the detached toolbar.
+        let work = DispatchWorkItem { [weak self] in
+            guard let self, self.hoveredWindows.isEmpty else { return }
+            self.endHover()
+            self.layoutHUD()
+        }
+        hoverTransition = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + Self.toolbarCrossingDelay, execute: work)
+    }
+    private func hideHUD() {
+        endHover()
+        dismissNotice?.cancel()
+        if pasteNotice != nil {
+            pasteNotice = nil
+            configureHUD()
+        }
+        hud?.orderOut(nil)
+    }
+    private func selectPin(keepHoverOrder: Bool = false) {
+        if Self.hoveredPin !== self { Self.endCurrentHover() }
+        if keepHoverOrder { windowsAboveBeforeHover.removeAll() }
         // A nonactivating panel can take keyboard focus in another app's full-screen
         // Space without bringing Patch's normal windows (and their Space) forward.
         if window?.isVisible == true {
@@ -2251,6 +2378,7 @@ private final class ImageToolsPinController: NSWindowController, NSWindowDelegat
         setSelected(true)
     }
     private func setSelected(_ value: Bool) {
+        showsSelectionHUD = value
         guard selected != value else { if value { layoutHUD() }; return }
         selected = value
         surface.selected = value
@@ -2287,7 +2415,7 @@ private final class ImageToolsPinController: NSWindowController, NSWindowDelegat
             // can already be true when this nonactivating panel takes key focus.
             NSRunningApplication.current.activate(options: [])
         }
-        selectPin()
+        selectPin(keepHoverOrder: event.window === window)
         guard let window else { return }
         dragOrigin = (point, inlineEditor == nil ? (imageFrame ?? textFrame ?? window.frame) : window.frame)
     }
@@ -2331,7 +2459,8 @@ private final class ImageToolsPinController: NSWindowController, NSWindowDelegat
         let frame = candidates.map { Self.frameFittingVisibleArea($0, in: visible) }.first { !$0.intersects(window.frame) }
             ?? Self.frameFittingVisibleArea(candidates[0], in: visible)
         hud.setFrame(frame, display: true)
-        if selected && window.isVisible && window.isKeyWindow {
+        let selectedHUD = selected && window.isKeyWindow && (showsSelectionHUD || textView?.isMoving == false)
+        if window.isVisible && (selectedHUD || Self.hoveredPin === self || pasteNotice != nil) {
             hud.order(.above, relativeTo: window.windowNumber)
         } else { hud.orderOut(nil) }
     }
@@ -2387,13 +2516,26 @@ private final class ImageToolsPinController: NSWindowController, NSWindowDelegat
             setTextEditing(false)
         } catch { showError(error) }
     }
-    private func setTextEditing(_ editing: Bool) {
+    private func setTextEditing(_ editing: Bool, focusPin: Bool = true) {
         guard let textView else { return }
+        if !editing && textView.hasMarkedText() { textView.unmarkText() }
         textView.isMoving = !editing
         textView.isSelectable = editing; textView.isEditable = editing
         if !editing { textView.setSelectedRange(NSRange(location: 0, length: 0)) }
         window?.invalidateCursorRects(for: textView)
-        selectPin(); configureHUD()
+        if let editingClickMonitor { NSEvent.removeMonitor(editingClickMonitor); self.editingClickMonitor = nil }
+        if editing {
+            // A click on another pin's non-key toolbar need not generate a resign-key notification.
+            editingClickMonitor = NSEvent.addLocalMonitorForEvents(matching: [.leftMouseDown, .rightMouseDown, .otherMouseDown]) {
+                [weak self] event in
+                if let self, let clicked = event.window, clicked !== self.window, clicked !== self.hud {
+                    self.setTextEditing(false, focusPin: false)
+                }
+                return event
+            }
+        }
+        if focusPin { selectPin() }
+        configureHUD()
         if editing { window?.makeFirstResponder(textView) }
     }
     private func colorSelectedText(_ color: NSColor) {
@@ -2613,13 +2755,13 @@ private final class ImageToolsPinController: NSWindowController, NSWindowDelegat
         return CGRect(x: min(max(requested.minX, visible.minX), visible.maxX - width),
                       y: min(max(requested.maxY - height, visible.minY), visible.maxY - height), width: width, height: height)
     }
-    @objc private func annotateImage() {
+    @objc func annotateImage() {
         guard inlineEditor == nil, let imageView, let window else { return }
         WindowActivationCoordinator.shared.register(window)
         beforeEditingFrame = window.frame
         beforeEditingImageFrame = imageFrame
         let handle = ImageToolsPinDragHandle()
-        handle.toolTip = L("拖动移动贴图")
+        handle.patchHoverHint = L("拖动移动贴图")
         handle.onMouseDown = { [weak self] in self?.beginMoving(with: $0) }
         handle.onMouseDragged = { [weak self] in self?.continueMoving(with: $0) }
         handle.onMouseUp = { [weak self] in self?.endMoving(with: $0) }
@@ -2684,11 +2826,63 @@ private final class ImageToolsPinController: NSWindowController, NSWindowDelegat
     @objc private func ocrImage() { if let imageView { onOCR?(imageView.image) } }
     private var clipboard: NSPasteboard = .general
 
+    private func copyPinContent(selectedOnly: Bool) throws {
+        if let imageView { try ImageToolsUI.copyPNG(imageView.image, pixelScale: imagePixelScale, to: clipboard) }
+        else { try copyTextContent(selectedOnly: selectedOnly) }
+    }
     @objc private func copyContent() {
         do {
-            if let imageView { try ImageToolsUI.copyPNG(imageView.image, pixelScale: imagePixelScale, to: clipboard) }
-            else { try copyTextContent(selectedOnly: true) }
+            try copyPinContent(selectedOnly: true)
         } catch { showError(error) }
+    }
+    private func copyAndPaste(frontmostPID: () -> pid_t? = { NSWorkspace.shared.frontmostApplication?.processIdentifier },
+                              canPost: () -> Bool = CGPreflightPostEventAccess,
+                              sendPaste: (pid_t) -> Bool = ImageToolsPinController.postPaste) {
+        let target = frontmostPID()
+        do { try copyPinContent(selectedOnly: false) }
+        catch { showError(error); return }
+        guard canPost() else {
+            showPasteNotice(L("已复制。缺少辅助功能权限，请按 ⌘V 粘贴。"))
+            return
+        }
+        guard let target, target != ProcessInfo.processInfo.processIdentifier,
+              frontmostPID() == target, sendPaste(target) else {
+            showPasteNotice(L("已复制。请在目标位置按 ⌘V 粘贴。"))
+            return
+        }
+        clearPasteNotice()
+    }
+
+    nonisolated private static func postPaste(to pid: pid_t) -> Bool {
+        guard let source = CGEventSource(stateID: .privateState),
+              let down = CGEvent(keyboardEventSource: source, virtualKey: 9, keyDown: true),
+              let up = CGEvent(keyboardEventSource: source, virtualKey: 9, keyDown: false) else { return false }
+        down.flags = .maskCommand
+        up.flags = .maskCommand
+        down.postToPid(pid)
+        up.postToPid(pid)
+        return true
+    }
+
+    private func showPasteNotice(_ message: String) {
+        dismissNotice?.cancel()
+        let label = NSTextField(labelWithString: message)
+        label.font = .systemFont(ofSize: 12)
+        label.textColor = ToolbarPalette.ink
+        pasteNotice = label
+        configureHUD()
+        NSAccessibility.post(element: label, notification: .announcementRequested,
+                             userInfo: [.announcement: message, .priority: NSAccessibilityPriorityLevel.medium.rawValue])
+        let work = DispatchWorkItem { [weak self] in self?.clearPasteNotice() }
+        dismissNotice = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + 5, execute: work)
+    }
+
+    private func clearPasteNotice() {
+        dismissNotice?.cancel()
+        guard pasteNotice != nil else { return }
+        pasteNotice = nil
+        configureHUD()
     }
     private func copyTextContent(selectedOnly: Bool) throws {
         guard let textView else { return }
@@ -2733,7 +2927,10 @@ private final class ImageToolsPinController: NSWindowController, NSWindowDelegat
     }
     func textDidChange(_ notification: Notification) { resizeText(); updateScale(); refreshTextStyleControls() }
     func windowDidBecomeKey(_ notification: Notification) { setSelected(true) }
-    func windowDidResignKey(_ notification: Notification) { setSelected(false) }
+    func windowDidResignKey(_ notification: Notification) {
+        if textView?.isMoving == false { setTextEditing(false, focusPin: false) }
+        setSelected(false)
+    }
     func windowDidMove(_ notification: Notification) {
         // Window managers and macOS may move the bounded host without invoking
         // our drag gesture. Keep the whole image at that new screen position.
@@ -2755,6 +2952,8 @@ private final class ImageToolsPinController: NSWindowController, NSWindowDelegat
     func windowWillClose(_ notification: Notification) {
         if let gestureDiagnosticMonitor { NSEvent.removeMonitor(gestureDiagnosticMonitor) }
         gestureDiagnosticMonitor = nil
+        if let editingClickMonitor { NSEvent.removeMonitor(editingClickMonitor); self.editingClickMonitor = nil }
+        hideHUD()
         setSelected(false)
         NotificationCenter.default.removeObserver(self)
         hud?.close(); hud = nil

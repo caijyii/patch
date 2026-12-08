@@ -36,7 +36,7 @@ final class ShortcutSettingsWindow: NSWindow {
 }
 
 @MainActor
-final class ShortcutRecorderButton: NSButton {
+final class ShortcutRecorderButton: ActionHintButton {
     var onClick: (() -> Void)?
     var onKey: ((NSEvent) -> Bool)?
     var onCancel: (() -> Void)?

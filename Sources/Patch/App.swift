@@ -239,7 +239,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
         guard homeController?.finishEditing() != false else { return }
         if recentController == nil {
             recentController = RecentContentWindowController(store: recentContent,
-                onCopy: { [weak self] in self?.clipboardMonitor.acknowledgeCopy() }) { [weak self] item in
+                onCopy: { [weak self] in self?.clipboardMonitor.acknowledgeCopy() },
+                onEditImage: { [weak self] item in
+                    self?.pinRecentItem(item, anchor: NSEvent.mouseLocation, editingImage: true)
+                }) { [weak self] item in
                 self?.pinRecentItem(item, anchor: NSEvent.mouseLocation)
             }
         }
@@ -256,11 +259,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
         }
     }
 
-    private func pinRecentItem(_ item: RecentContentStore.Item, anchor: NSPoint, batchIndex: Int = 0) {
+    private func pinRecentItem(_ item: RecentContentStore.Item, anchor: NSPoint, batchIndex: Int = 0, editingImage: Bool = false) {
         switch item.content {
         case .image(let data, _, let scale):
             guard let image = NSImage(data: data)?.cgImage(forProposedRect: nil, context: nil, hints: nil) else { return }
-            imageTools.pinImage(image, pixelScale: scale, recordsHistory: false, anchor: anchor, batchIndex: batchIndex)
+            imageTools.pinImage(image, pixelScale: scale, recordsHistory: false, anchor: anchor, batchIndex: batchIndex, editing: editingImage)
         case .text(let text):
             if let rich = item.richText { imageTools.pinText(rich, recordsHistory: false, anchor: anchor, batchIndex: batchIndex) }
             else { imageTools.pinText(text, recordsHistory: false, anchor: anchor, batchIndex: batchIndex) }

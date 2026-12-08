@@ -174,7 +174,7 @@ final class ToolbarSeparator: NSView {
     }
 }
 
-class SelectionButton: NSButton {
+class SelectionButton: ActionHintButton {
     static let annotationSymbol = "pencil.tip"
     /// A template T has the same shape in every app/system language. SF textformat localizes its artwork.
     static var textAnnotationImage: NSImage {
@@ -214,8 +214,6 @@ class SelectionButton: NSButton {
     var actionBlock: (() -> Void)?
     private let glyph = PassiveImageView()
     private let caption = PassiveTextField(labelWithString: "")
-    private var hoverTracking: NSTrackingArea?
-    private(set) var isPointerInside = false
     private let hoverSurface = CALayer()
     private var hoverWork: DispatchWorkItem?
     private var hoverIsReady = false
@@ -303,19 +301,12 @@ class SelectionButton: NSButton {
         return CGSize(width: ceil(size.width), height: ceil(size.height))
     }
 
-    override func updateTrackingAreas() {
-        super.updateTrackingAreas()
-        if let hoverTracking { removeTrackingArea(hoverTracking) }
-        let tracking = NSTrackingArea(rect: .zero, options: [.mouseEnteredAndExited, .activeAlways, .inVisibleRect], owner: self)
-        addTrackingArea(tracking); hoverTracking = tracking
-    }
-
     override func viewDidMoveToWindow() {
         super.viewDidMoveToWindow()
         needsLayout = true
         if window == nil {
             hoverWork?.cancel(); hoverWork = nil
-            isPointerInside = false; hoverIsReady = false
+            hoverIsReady = false
             updateInteraction()
         }
     }
@@ -327,7 +318,7 @@ class SelectionButton: NSButton {
 
     override func mouseEntered(with event: NSEvent) {
         guard !isPointerInside else { return }
-        isPointerInside = true
+        super.mouseEntered(with: event)
         hoverWork?.cancel()
         guard isEnabled else { return }
         let work = DispatchWorkItem { [weak self] in
@@ -339,12 +330,8 @@ class SelectionButton: NSButton {
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.18, execute: work)
     }
 
-    override func mouseExited(with event: NSEvent) {
-        resetPointerFeedback()
-    }
-
-    func resetPointerFeedback() {
-        isPointerInside = false
+    override func resetPointerFeedback() {
+        super.resetPointerFeedback()
         hoverWork?.cancel(); hoverWork = nil
         hoverIsReady = false
         super.highlight(false)

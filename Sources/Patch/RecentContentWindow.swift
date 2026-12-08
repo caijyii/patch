@@ -52,85 +52,24 @@ private final class RecentPanelView: NSView {
 private final class RecentGridView: NSView { override var isFlipped: Bool { true } }
 
 @MainActor
-private final class RecentInfoButton: NSButton {
-    var onHover: ((Bool) -> Void)?
-    private var tracking: NSTrackingArea?
-    override func updateTrackingAreas() {
-        super.updateTrackingAreas()
-        if let tracking { removeTrackingArea(tracking) }
-        let tracking = NSTrackingArea(rect: .zero,
-            options: [.mouseEnteredAndExited, .activeAlways, .inVisibleRect], owner: self)
-        addTrackingArea(tracking); self.tracking = tracking
-    }
-    override func mouseEntered(with event: NSEvent) { onHover?(true) }
-    override func mouseExited(with event: NSEvent) { onHover?(false) }
+private class RecentActionButton: ActionHintButton {
+    override var hintScope: String { "history" }
 }
 
-/// Explicit hover feedback also works when native help rectangles overlap the
-/// full-card target. Keep toolTip as the semantic description for every action.
-@MainActor
-private class RecentActionButton: NSButton {
-    private static weak var hintOwner: RecentActionButton?
-    private var hint: String?
-    private var tracking: NSTrackingArea?
-    private var pendingHint: DispatchWorkItem?
-    private var hintPopover: NSPopover?
-    override var toolTip: String? {
-        get { hint }
-        set { hint = newValue; super.toolTip = nil; dismissHint() }
-    }
-    override func updateTrackingAreas() {
-        super.updateTrackingAreas()
-        if let tracking { removeTrackingArea(tracking) }
-        let tracking = NSTrackingArea(rect: .zero,
-            options: [.mouseEnteredAndExited, .activeAlways, .inVisibleRect], owner: self)
-        addTrackingArea(tracking); self.tracking = tracking
-    }
-    override func mouseEntered(with event: NSEvent) {
-        super.mouseEntered(with: event)
-        RecentActionButton.hintOwner?.dismissHint()
-        RecentActionButton.hintOwner = self
-        let work = DispatchWorkItem { [weak self] in self?.showHint() }
-        pendingHint = work
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.35, execute: work)
-    }
-    override func mouseExited(with event: NSEvent) { dismissHint(); super.mouseExited(with: event) }
-    override func mouseDown(with event: NSEvent) { dismissHint(); super.mouseDown(with: event) }
-    override func performClick(_ sender: Any?) { dismissHint(); super.performClick(sender) }
-    override func viewDidMoveToWindow() {
-        super.viewDidMoveToWindow()
-        if window == nil { dismissHint() }
-    }
-    private func dismissHint() {
-        pendingHint?.cancel(); pendingHint = nil
-        hintPopover?.close(); hintPopover = nil
-        if RecentActionButton.hintOwner === self { RecentActionButton.hintOwner = nil }
-    }
-    private func showHint() {
-        guard let hint, !hint.isEmpty, isEnabled, !isHiddenOrHasHiddenAncestor,
-              window?.isVisible == true else { return }
-        let label = NSTextField(wrappingLabelWithString: hint)
-        label.identifier = NSUserInterfaceItemIdentifier("history.action-hint-text")
-        label.font = .systemFont(ofSize: 12)
-        let width = min(280, ceil((hint as NSString).size(withAttributes: [.font: label.font!]).width) + 4)
-        let height = ceil(label.cell?.cellSize(forBounds: CGRect(x: 0, y: 0, width: width, height: 1000)).height ?? 18)
-        let controller = NSViewController()
-        controller.view = NSView(frame: CGRect(x: 0, y: 0, width: width + 20, height: height + 14))
-        controller.view.identifier = NSUserInterfaceItemIdentifier("history.action-hint")
-        label.frame = CGRect(x: 10, y: 7, width: width, height: height)
-        controller.view.addSubview(label)
-        // The button dismisses its hint on exit or press. Transient dismissal consumes the first click.
-        let popover = NSPopover(); popover.behavior = .applicationDefined; popover.animates = false
-        popover.contentViewController = controller; popover.contentSize = controller.view.bounds.size
-        hintPopover = popover
-        popover.show(relativeTo: bounds, of: self, preferredEdge: .minY)
-        controller.view.window?.ignoresMouseEvents = true
+private class RecentIconButton: RecentActionButton {
+    override func draw(_ dirtyRect: NSRect) {
+        if isEnabled && (isPointerInside || isHighlighted) {
+            NSColor.labelColor.withAlphaComponent(isHighlighted ? 0.18 : 0.09).setFill()
+            NSBezierPath(roundedRect: bounds, xRadius: 6, yRadius: 6).fill()
+        }
+        super.draw(dirtyRect)
     }
 }
 
 @MainActor
 final class RecentContentWindowController: NSWindowController, NSWindowDelegate {
     private let store: RecentContentStore
+    private let onEditImage: (RecentContentStore.Item) -> Void
     private let onPin: (RecentContentStore.Item) -> Void
     private let now: () -> Date
     private let pasteboard: NSPasteboard
@@ -143,8 +82,7 @@ final class RecentContentWindowController: NSWindowController, NSWindowDelegate 
     private let notice = NSTextField(wrappingLabelWithString: "")
     private let clear = RecentActionButton(title: L("清空"), target: nil, action: nil)
     private let typeFilter = NSSegmentedControl(labels: [], trackingMode: .selectOne, target: nil, action: nil)
-    private let info = RecentInfoButton(image: NSImage(systemSymbolName: "info.circle", accessibilityDescription: nil)!, target: nil, action: nil)
-    private var infoPopover: NSPopover?
+    private let info = RecentActionButton(image: NSImage(systemSymbolName: "info.circle", accessibilityDescription: nil)!, target: nil, action: nil)
     private var groups: [(label: NSTextField, cards: [RecentCardView])] = []
     private var empty: NSTextField?
     private var refreshTimer: Timer?
@@ -154,8 +92,10 @@ final class RecentContentWindowController: NSWindowController, NSWindowDelegate 
     init(store: RecentContentStore, now: @escaping () -> Date = Date.init,
          pasteboard: NSPasteboard = .general, onCopy: @escaping () -> Void = {},
          openVideo: @escaping (URL) -> Bool = { NSWorkspace.shared.open($0) },
+         onEditImage: @escaping (RecentContentStore.Item) -> Void = { _ in },
          onPin: @escaping (RecentContentStore.Item) -> Void) {
         self.store = store; self.now = now; self.pasteboard = pasteboard; self.onPin = onPin
+        self.onEditImage = onEditImage
         self.onCopy = onCopy; self.openVideo = openVideo
         let window = NSWindow(contentRect: CGRect(x: 0, y: 0, width: 600, height: 560),
                               styleMask: [.titled, .closable, .resizable], backing: .buffered, defer: false)
@@ -179,9 +119,6 @@ final class RecentContentWindowController: NSWindowController, NSWindowDelegate 
         info.isBordered = false; info.contentTintColor = .secondaryLabelColor
         info.image = info.image?.withSymbolConfiguration(.init(pointSize: 13, weight: .regular))
         info.target = self; info.action = #selector(showInfo)
-        info.onHover = { [weak self] entered in
-            if entered { self?.showInfo() } else { self?.infoPopover?.close() }
-        }
         status.textColor = .secondaryLabelColor; status.font = .systemFont(ofSize: 12)
         status.identifier = NSUserInterfaceItemIdentifier("history.count")
         notice.textColor = .secondaryLabelColor; notice.font = .systemFont(ofSize: 11)
@@ -223,13 +160,23 @@ final class RecentContentWindowController: NSWindowController, NSWindowDelegate 
             ? L("共 1 条") : LF("共 %d 条", filtered.count)
         for (index, title) in [L("全部"), L("图片"), L("文本"), L("视频")].enumerated() {
             typeFilter.setLabel(title, forSegment: index)
-            typeFilter.setToolTip(LF("筛选%@记录", title), forSegment: index)
             typeFilter.setWidth(max(52, ceil((title as NSString).size(withAttributes: [.font: NSFont.systemFont(ofSize: NSFont.systemFontSize)]).width) + 28), forSegment: index)
         }
         typeFilter.setAccessibilityLabel(L("内容类型"))
-        typeFilter.toolTip = L("筛选剪贴记录")
+        typeFilter.setPatchHoverHint(L("筛选剪贴记录")) { [weak typeFilter] point in
+            guard let control = typeFilter, control.bounds.contains(point) else { return nil }
+            // This control uses explicit segment widths and is laid out at its fitting width.
+            let offset = control.userInterfaceLayoutDirection == .rightToLeft
+                ? control.bounds.maxX - point.x : point.x - control.bounds.minX
+            var edge: CGFloat = 0
+            for index in 0..<control.segmentCount {
+                edge += control.width(forSegment: index)
+                if offset < edge, let title = control.label(forSegment: index) { return LF("筛选%@记录", title) }
+            }
+            return nil
+        }
         let explanation = RecentContentPresentation.historyExplanation
-        info.toolTip = nil
+        info.toolTip = explanation
         info.setAccessibilityLabel(explanation); info.setAccessibilityHelp(explanation)
         notice.stringValue = store.notice.map { L($0) } ?? ""; notice.isHidden = store.notice == nil
         let current = now()
@@ -246,6 +193,7 @@ final class RecentContentWindowController: NSWindowController, NSWindowDelegate 
                 let card = RecentCardView(item: item, now: current)
                 card.pin.target = self; card.pin.action = #selector(pinItem(_:))
                 card.remove.target = self; card.remove.action = #selector(removeItem(_:))
+                card.edit?.target = self; card.edit?.action = #selector(editImage(_:))
                 card.copy.target = self; card.copy.action = #selector(copyItem(_:))
                 grid.addSubview(card)
                 return card
@@ -297,10 +245,10 @@ final class RecentContentWindowController: NSWindowController, NSWindowDelegate 
         let sideInset = max(24, track + 6)
         let usableWidth = max(1, width - sideInset * 2)
         let gap: CGFloat = 12
-        // Keep the complete type/time caption beside both actions; narrow windows
+        // Keep the complete type/time caption beside the card actions; narrow windows
         // use fewer columns instead of truncating the timestamp.
         let minimumCardWidth = max(238, groups.flatMap(\.cards).map {
-            ceil($0.metadata.intrinsicContentSize.width) + 88
+            ceil($0.metadata.intrinsicContentSize.width) + ($0.edit == nil ? 88 : 120)
         }.max() ?? 0)
         let columns = max(1, min(3, Int((usableWidth + gap) / (minimumCardWidth + gap))))
         let cardWidth = floor((usableWidth - CGFloat(columns - 1) * gap) / CGFloat(columns))
@@ -333,23 +281,13 @@ final class RecentContentWindowController: NSWindowController, NSWindowDelegate 
         store.clear(selectedFilter)
     }
     @objc private func showInfo() {
-        guard infoPopover?.isShown != true else { return }
-        let controller = NSViewController()
-        let text = RecentContentPresentation.historyExplanation, font = NSFont.systemFont(ofSize: 12)
-        let width = min(360, ceil((text as NSString).size(withAttributes: [.font: font]).width)) + 4
-        let label = NSTextField(wrappingLabelWithString: text)
-        label.identifier = NSUserInterfaceItemIdentifier("history.info-explanation")
-        label.font = font
-        label.lineBreakStrategy = []
-        let height = ceil(label.cell?.cellSize(forBounds: CGRect(x: 0, y: 0, width: width, height: 1000)).height ?? 0)
-        controller.view = NSView(frame: CGRect(x: 0, y: 0, width: width + 20, height: height + 14))
-        controller.view.identifier = NSUserInterfaceItemIdentifier("history.info-popover")
-        label.font = font; label.frame = CGRect(x: 10, y: 7, width: width, height: height)
-        controller.view.addSubview(label)
-        let popover = NSPopover(); popover.behavior = .transient; popover.animates = false
-        popover.contentViewController = controller; popover.contentSize = controller.view.bounds.size
-        infoPopover = popover
-        popover.show(relativeTo: info.bounds, of: info, preferredEdge: .minY)
+        let click = NSApp.currentEvent.flatMap { event -> NSPoint? in
+            guard event.window === info.window, [.leftMouseDown, .leftMouseUp].contains(event.type),
+                  info.bounds.contains(info.convert(event.locationInWindow, from: nil)) else { return nil }
+            return event.locationInWindow
+        }
+        ActionHoverHint.shared.schedule(for: info, text: RecentContentPresentation.historyExplanation,
+                                        scope: info.hintScope, atWindowPoint: click, immediately: true)
     }
     @objc private func removeItem(_ sender: NSButton) {
         if let value = sender.identifier?.rawValue, let id = UUID(uuidString: value) { store.remove(id) }
@@ -365,6 +303,11 @@ final class RecentContentWindowController: NSWindowController, NSWindowDelegate 
         }
         pasteboard.clearContents()
         guard pasteboard.writeObjects([value]) else { throw PatchError(message: L("复制失败 · 可重试")) }
+    }
+    @objc private func editImage(_ sender: NSButton) {
+        guard let id = sender.identifier?.rawValue,
+              let item = store.items.first(where: { $0.id.uuidString == id }), case .image = item.content else { return }
+        onEditImage(item)
     }
     @objc private func pinItem(_ sender: NSButton) {
         guard let value = sender.identifier?.rawValue,
@@ -423,7 +366,7 @@ final class RecentContentWindowController: NSWindowController, NSWindowDelegate 
         }
     }
     func windowWillClose(_ notification: Notification) {
-        refreshTimer?.invalidate(); refreshTimer = nil; infoPopover?.close(); infoPopover = nil
+        refreshTimer?.invalidate(); refreshTimer = nil; ActionHoverHint.shared.dismiss(for: info)
         // Closed cards must release their copies of records evicted by the store.
         grid.subviews.forEach { $0.removeFromSuperview() }; groups.removeAll(); empty = nil
     }
@@ -437,6 +380,7 @@ private final class RecentMetadataLabel: NSTextField {
 
 private final class RecentCardView: NSView {
     let pin: RecentItemButton
+    private(set) var edit: RecentActionButton?
     let remove: NSButton
     let copy: RecentCopyButton
     let metadata: RecentMetadataLabel
@@ -445,7 +389,7 @@ private final class RecentCardView: NSView {
         pin = RecentItemButton(item: item, now: now)
         metadata = RecentMetadataLabel(labelWithString: pin.caption)
         copy = RecentCopyButton(item: item)
-        remove = RecentActionButton(image: NSImage(systemSymbolName: "trash", accessibilityDescription: L("删除这条记录"))!, target: nil, action: nil)
+        remove = RecentIconButton(image: NSImage(systemSymbolName: "trash", accessibilityDescription: L("删除这条记录"))!, target: nil, action: nil)
         super.init(frame: .zero)
         identifier = NSUserInterfaceItemIdentifier("history.card.\(item.id.uuidString)")
         pin.identifier = NSUserInterfaceItemIdentifier(item.id.uuidString)
@@ -458,13 +402,25 @@ private final class RecentCardView: NSView {
         remove.isBordered = false; remove.contentTintColor = .secondaryLabelColor
         remove.toolTip = L("删除这条记录"); remove.setAccessibilityLabel(LF("删除%@：%@", item.kindTitle, item.title))
         addSubview(pin); addSubview(metadata); addSubview(copy); addSubview(remove)
+        if case .image = item.content {
+            let button = RecentIconButton(image: NSImage(systemSymbolName: "pencil", accessibilityDescription: nil)!,
+                                          target: nil, action: nil)
+            button.identifier = pin.identifier
+            button.isBordered = false; button.contentTintColor = .secondaryLabelColor
+            button.toolTip = L("编辑图片")
+            button.setAccessibilityLabel(LF("编辑图片：%@", item.title))
+            edit = button
+            addSubview(button)
+        }
     }
     required init?(coder: NSCoder) { fatalError("init(coder:) is not supported") }
     override func layout() {
         super.layout(); pin.frame = bounds
         remove.frame = CGRect(x: bounds.width - 36, y: bounds.height - 36, width: 28, height: 28)
         copy.frame = remove.frame.offsetBy(dx: -32, dy: 0)
-        metadata.frame = CGRect(x: 12, y: copy.frame.midY - 9, width: copy.frame.minX - 20, height: 18)
+        edit?.frame = copy.frame.offsetBy(dx: -32, dy: 0)
+        let actionsStart = edit?.frame.minX ?? copy.frame.minX
+        metadata.frame = CGRect(x: 12, y: copy.frame.midY - 9, width: max(0, actionsStart - 20), height: 18)
     }
     func refreshTime(_ now: Date) {
         pin.refreshTime(now)
@@ -472,7 +428,7 @@ private final class RecentCardView: NSView {
     }
 }
 
-private final class RecentCopyButton: RecentActionButton {
+private final class RecentCopyButton: RecentIconButton {
     private var reset: DispatchWorkItem?
     init(item: RecentContentStore.Item) {
         super.init(frame: .zero)

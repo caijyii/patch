@@ -14,7 +14,7 @@ extension AnnotationControls {
 }
 SWIFT
 xcrun swiftc -parse-as-library -swift-version 5 -sdk "$screenleaf_sdk" -module-cache-path "$screenleaf_cache" \
-    -target "$(uname -m)-apple-macosx15.0" Sources/Patch/CaptureRegion.swift Sources/Patch/SelectionGeometry.swift \
+    -target "$(uname -m)-apple-macosx15.0" Sources/Patch/HoverHint.swift Sources/Patch/CaptureRegion.swift Sources/Patch/SelectionGeometry.swift \
     Sources/Patch/InlineSubjectSelection.swift Sources/Patch/ScrollEventRouting.swift Sources/Patch/ImageTools.swift \
     Sources/Patch/SubjectExtraction.swift Sources/Patch/SubjectSelection.swift Sources/Patch/Localization.swift Sources/Patch/WindowTitle.swift Sources/Patch/WindowActivation.swift Sources/Patch/HomeSeason.swift Sources/Patch/WindowAmbientBackground.swift \
     Sources/Patch/Preferences.swift "$sticker_work/AnnotationControlsForTesting.swift" Sources/Patch/DemoImage.swift \

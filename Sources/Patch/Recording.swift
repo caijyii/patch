@@ -259,7 +259,7 @@ final class RecordingCoordinator: NSObject {
         durationLabel.isHidden = idle || phase == .preparing || phase == .countdown
         statusLabel.isHidden = statusLabel.stringValue.isEmpty
         fileLabel.isHidden = !idle || fileLabel.stringValue.isEmpty
-        fileLabel.toolTip = fileLabel.stringValue; statusLabel.toolTip = statusLabel.stringValue
+        fileLabel.patchHoverHint = fileLabel.stringValue; statusLabel.patchHoverHint = statusLabel.stringValue
         let padding: CGFloat = 12, gap: CGFloat = 8, maxWidth: CGFloat = 352
         let audioSize = audioToolbar.arrange(maxWidth: maxWidth)
         let actionSize = actionToolbar.arrange(maxWidth: maxWidth)

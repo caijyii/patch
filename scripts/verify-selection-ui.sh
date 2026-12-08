@@ -21,7 +21,7 @@ cat "$task_root/Sources/Patch/RegionSelector.swift" "$task_root/scripts/verify-s
 printf 'Verifying selection UI with SDK: %s\n' "$task_sdk"
 xcrun swiftc -parse-as-library -swift-version 5 -sdk "$task_sdk" \
     -module-cache-path "$task_work/module-cache" -target arm64-apple-macosx15.0 \
-    "$task_root/Sources/Patch/CaptureRegion.swift" \
+    "$task_root/Sources/Patch/HoverHint.swift" "$task_root/Sources/Patch/CaptureRegion.swift" \
     "$task_root/Sources/Patch/SelectionGeometry.swift" \
     "$task_root/Sources/Patch/InlineSubjectSelection.swift" \
     "$task_root/Sources/Patch/ScrollEventRouting.swift" \

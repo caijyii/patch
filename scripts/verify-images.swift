@@ -82,7 +82,7 @@ extension ImageToolsPinController {
     fileprivate var verificationTextStyles: [NSButton] { textStyleButtons }
     fileprivate var verificationHUDMainButtons: [SelectionButton] { (toolbar.rows.first ?? []).compactMap { $0 as? SelectionButton } }
     fileprivate var verificationHUDButtons: [SelectionButton] { toolbar.rows.flatMap { $0 }.compactMap { $0 as? SelectionButton } }
-    fileprivate var verificationCopyButtons: [SelectionButton] { toolbar.rows.flatMap { $0 }.compactMap { $0 as? SelectionButton }.filter { $0.title.hasPrefix("复制") } }
+    fileprivate var verificationCopyButtons: [SelectionButton] { toolbar.rows.flatMap { $0 }.compactMap { $0 as? SelectionButton }.filter { ["复制图片", "复制文字"].contains($0.title) } }
     fileprivate var verificationImage: CGImage? { imageView?.image }
     fileprivate var verificationTextView: ImageToolsPinTextView? { textView }
     fileprivate func verificationEditing(_ value: Bool) { setTextEditing(value) }
@@ -175,6 +175,12 @@ extension ImageToolsPinController {
     fileprivate func verificationCompleteTextFromMenu() { toggleMoveMode() }
     fileprivate func verificationCopy(to board: NSPasteboard) { clipboard = board; copyContent() }
     fileprivate var verificationClipboard: NSPasteboard { clipboard }
+    fileprivate func verificationPaste(_ board: NSPasteboard, permitted: Bool,
+                                       target: () -> pid_t?, post: (pid_t) -> Bool) -> String? {
+        clipboard = board
+        copyAndPaste(frontmostPID: target, canPost: { permitted }, sendPaste: post)
+        return pasteNotice?.stringValue
+    }
     fileprivate func verificationWheel(_ amount: Int32, precise: Bool) throws {
         guard let view: NSView = imageView ?? textView else { return }
         let event = PinScrollEvent()
@@ -274,6 +280,7 @@ private struct ImageToolsVerification {
                 return
             }
             if CommandLine.arguments.contains("--annotation-styles") {
+                try verifyPinPaste()
                 try verifyTextStyleRoundTrip()
                 try verifyTextPinStyleControls()
                 try verifyDefaultTextColorCopy()
@@ -441,6 +448,17 @@ private struct ImageToolsVerification {
         try verifyImageHost(second, inset: 1)
         try require(second.window!.frame != pin.window!.frame && pin.verificationWholeImageFrame == expectedImage,
                     "New repeated pin covered the first or moved the existing pin")
+        let ids = [second.window!.windowNumber, pin.window!.windowNumber]
+        @MainActor func pinOrder() -> [Int] {
+            (NSWindow.windowNumbers(options: []) ?? []).map(\.intValue).filter(ids.contains)
+        }
+        pin.mouseEntered(with: NSEvent.enterExitEvent(with: .mouseEntered, location: NSPoint(x: 4, y: 4),
+            modifierFlags: [], timestamp: 0, windowNumber: ids[1], context: nil, eventNumber: 1,
+            trackingNumber: 0, userData: nil)!)
+        try require(pinOrder() == Array(ids.reversed()), "Bottom pin did not come forward for hover")
+        coordinator.togglePins()
+        coordinator.togglePins()
+        try require(pinOrder() == ids, "Hiding during hover saved the temporary order")
         coordinator.togglePins()
         coordinator.pinImage(source, pixelScale: 2, recordsHistory: false, anchor: trigger)
         let third = coordinator.verificationPins.first { $0 !== pin && $0 !== second }!
@@ -1124,6 +1142,30 @@ private struct ImageToolsVerification {
         print("PASS: image/text pin annotation entries share glyphs and keep emphasized completion together at the right end, including narrow toolbars and text styles")
     }
 
+    @MainActor private static func verifyPinPaste() throws {
+        let board = NSPasteboard.withUniqueName()
+        defer { board.releaseGlobally() }
+        let text = ImageToolsPinController(text: "合成文字")
+        let image = ImageToolsPinController(image: try solidImage(), pixelScale: 2)
+        defer { text.close(); image.close() }
+        var sent: [pid_t] = []
+        let pid: pid_t = 42
+        func post(_ target: pid_t) -> Bool { sent.append(target); return true }
+        let denied = text.verificationPaste(board, permitted: false, target: { pid }, post: post)
+        try require(denied?.contains("缺少辅助功能权限") == true && sent.isEmpty &&
+                    board.string(forType: .string) == "合成文字" && board.data(forType: .rtf) != nil,
+                    "Permission fallback lost text, styles, or explanation")
+        let notice = image.verificationPaste(board, permitted: true, target: { pid }, post: post)
+        try require(notice == nil && sent == [pid] && board.data(forType: .png) != nil,
+                    "Image paste did not copy PNG and dispatch once to the original target")
+        var frontmost: [pid_t] = [pid, pid + 1]
+        let changed = text.verificationPaste(board, permitted: true, target: { frontmost.removeFirst() }, post: post)
+        try require(changed != nil && sent == [pid], "Focus changed during copy but paste was still dispatched")
+        let ok = text.verificationPaste(board, permitted: true, target: { pid }, post: post)
+        try require(ok == nil && sent == [pid, pid], "A valid text paste did not clear the fallback and dispatch once")
+        print("PASS: image and rich-text paste routing, permission fallback and target change")
+    }
+
     @MainActor private static func verifyCopyButtonStates() throws {
         let source = try solidImage()
         let imagePin = ImageToolsPinController(image: source)
@@ -1722,7 +1764,10 @@ private struct ImageToolsVerification {
         context.setFillColor(CGColor(red: 0.1, green: 0.4, blue: 0.8, alpha: 1))
         context.fill(CGRect(x: 20, y: 12, width: 40, height: 36))
         let transparent = context.makeImage()!
-        let transparentPin = ImageToolsPinController(image: transparent, preferences: preferences)
+        // Sample a fully covered border pixel independently of the live pointer's subpixel position.
+        let visible = NSScreen.main!.visibleFrame
+        let anchor = NSPoint(x: floor(visible.midX), y: floor(visible.midY))
+        let transparentPin = ImageToolsPinController(image: transparent, preferences: preferences, anchor: anchor)
         defer { transparentPin.close() }
         guard let transparentWindow = transparentPin.window, let content = transparentWindow.contentView else {
             throw ImageToolsVerificationFailure(description: "Missing transparent pin window")
@@ -2079,7 +2124,7 @@ private struct ImageToolsVerification {
         try require(imageHUD.styleMask.contains(.nonactivatingPanel) && !imageHUD.canBecomeKey && !imageHUD.canBecomeMain
                     && !imageHUD.frame.intersects(pinWindow.frame),
                     "Pin action HUD can steal key focus or overlays the image")
-        try require(imagePin.verificationHUDTitles == ["标注", "提取文字", "复制图片", "保存 PNG", "关闭贴图"],
+        try require(imagePin.verificationHUDTitles == ["标注", "提取文字", "复制图片", "复制并粘贴", "保存 PNG", "关闭贴图"],
                     "Image selection HUD lacks the requested actions")
         var hudOCRSource: CGImage?
         imagePin.onOCR = { hudOCRSource = $0 }
@@ -2187,7 +2232,7 @@ private struct ImageToolsVerification {
                     && abs(textWindow.frame.minX - textFrame.minX + 30) < 0.1
                     && abs(textWindow.frame.minY - textFrame.minY - 25) < 0.1,
                     "Option-drag on a text pin did not move and select its window: before=\(textFrame) after=\(textWindow.frame) textSelected=\(textPin.verificationSelected) imageSelected=\(imagePin.verificationSelected)")
-        try require(textPin.verificationHUDTitles == ["编辑文字", "复制文字", "关闭贴图"], "Text selection HUD contains image-only actions")
+        try require(textPin.verificationHUDTitles == ["编辑文字", "复制文字", "复制并粘贴", "关闭贴图"], "Text selection HUD contains image-only actions")
         try textPin.verificationWheel(2, precise: false)
         textPin.verificationPinch(1.2)
         try require(try textPin.verificationTextLayout() == textBefore, "Text zoom rewrapped the fixed-width document")

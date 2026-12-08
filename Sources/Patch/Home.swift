@@ -50,7 +50,7 @@ final class HomeFeatureTile: NSView {
     let shortcutButton: NSButton
     var shortcutButtons: [NSButton] { [keycap, alternateKeycap] }
     var removeShortcutButtons: [NSButton] { removeButtons }
-    let addShortcutButton = NSButton(title: "+", target: nil, action: nil)
+    let addShortcutButton = ActionHintButton(title: "+", target: nil, action: nil)
     var shortcutControls: [NSView] { shortcutButtons + removeShortcutButtons + [addShortcutButton] }
     let surface = CALayer()
     let fixedFrame = CALayer()
@@ -81,7 +81,7 @@ final class HomeFeatureTile: NSView {
     private let launch: HomeActionButton
     private let keycap: HomeActionButton
     private let alternateKeycap = HomeActionButton(frame: .zero)
-    private let removeButtons = [NSButton(title: "×", target: nil, action: nil), NSButton(title: "×", target: nil, action: nil)]
+    private let removeButtons = [ActionHintButton(title: "×", target: nil, action: nil), ActionHintButton(title: "×", target: nil, action: nil)]
     private var allowsShortcutEditing = true
     private let reducedTransparency: () -> Bool
 
@@ -375,7 +375,7 @@ final class HomeFeatureTile: NSView {
     }
 }
 
-@MainActor private final class HomeActionButton: NSButton {
+@MainActor private final class HomeActionButton: ActionHintButton {
     var onClick: (() -> Void)?
     var onPress: (() -> Void)?
     var onFocusChange: (() -> Void)?
@@ -489,7 +489,7 @@ final class HomeWindowController: NSWindowController, NSWindowDelegate {
     private let onOptionsChanged: () -> Void
     private let permissionBanner = HomeFlippedView()
     private let permissionLabel = NSTextField(wrappingLabelWithString: L("需要屏幕录制权限"))
-    private let permissionButton = NSButton(title: L("去授权"), target: nil, action: nil)
+    private let permissionButton = ActionHintButton(title: L("去授权"), target: nil, action: nil)
     private var optionsPage: AppOptionsView!
     private(set) var isShowingOptions = false
     private var isRefreshing = false
@@ -694,7 +694,7 @@ final class HomeWindowController: NSWindowController, NSWindowDelegate {
             feedback.stringValue = isEditing ? L("每项最多 2 组 · Esc 取消编辑") : ""
             feedback.textColor = HomeWindowPalette.muted
         }
-        feedback.toolTip = feedback.stringValue.isEmpty ? nil : feedback.stringValue
+        feedback.patchHoverHint = feedback.stringValue.isEmpty ? nil : feedback.stringValue
         optionsButton.isHidden = isEditing
         refreshPermissions()
         footer.isHidden = isShowingOptions

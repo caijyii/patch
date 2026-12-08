@@ -83,9 +83,9 @@ Updates are manual: download a newer version from the [latest stable release](ht
 
 ## Recent updates
 
-Version 0.1.6 keeps screenshots started from the main window on the current desktop. In clipboard history, click the checkerboard to pin an image, or click Copy or Delete once even when a hover tip is visible.
+Hover over a pin and click **Copy and Paste** to paste the image or text at the cursor in the destination app.
 
-See the [release notes](docs/release-notes.en.md).
+[Release notes for published versions](docs/release-notes.en.md)
 
 ## Feedback and contributions
 

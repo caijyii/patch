@@ -16,7 +16,7 @@ Swift 模块与源码目录统一为 `Patch`（`Sources/Patch`），测试模块
 - `bash scripts/verify-preferences.sh --model-only` 检查内存存储和虚拟热键后端；不注册真实系统快捷键。
 - `bash scripts/verify-multi-shortcut-ui.sh` 检查双快捷键的单行布局、编辑操作和屏幕像素对齐，使用内存设置与虚拟热键；加 `--build-only` 可只编译。
 - `bash scripts/verify-recent-content.sh` 用独立命名剪贴板、合成图片和内存偏好检查历史、自动收录、外观与界面，以及操作按钮悬浮气泡的显示、取消和关闭；不读取或修改系统通用剪贴板。`--text-actions` 单独检查文字卡片的贴出／复制／删除、富文本与纯文本复制、中英深浅外观及窄窗口布局，并确认直接粘贴按钮、目标定位与授权提醒已移除；不读取外部输入框或发送跨应用按键。
-- `bash scripts/verify-recent-content.sh --image-actions` 模拟点击图片卡片两侧的棋盘格、图内透明与不透明位置、底部时间文字，并验证从卡片移到复制或删除按钮后，即使悬停提示已经出现，第一次单击也只执行对应操作。
+- `bash scripts/verify-recent-content.sh --image-actions` 模拟点击图片卡片两侧的棋盘格、图内透明与不透明位置、底部时间文字，并逐个验证编辑、复制、删除按钮的悬浮底色、移出复原，以及提示出现后的首次单击。
 - `bash scripts/verify-recent-quotas.sh` 验证文字、图片和视频的独立容量，以及合成视频的文件引用、缩略图、去重、清空竞态和失效处理。输出的合成视频可传给 `bash scripts/verify-history-video-ui.sh <合成视频路径>`，检查视频过滤、复制、播放器失败和原文件失效提示；使用独立命名剪贴板与注入的播放器，不启动真实播放器。
 - `bash scripts/verify-permissions.sh` 检查只读权限状态和授权提示顺序；`bash scripts/verify-workflow.sh` 检查中英菜单、按钮/快捷键授权入口与混合批量贴图。均不请求真实权限或读取通用剪贴板。
 - `bash scripts/verify-home-options.sh` 检查同窗口设置、授权按钮、中英布局以及透明度与深浅色对照。
@@ -27,7 +27,7 @@ Swift 模块与源码目录统一为 `Patch`（`Sources/Patch`），测试模块
 - `bash scripts/verify-alert-layout.sh` 用合成弹窗检查屏幕权限、长截图控制权限、权限未生效、标注清除提醒、通用错误和隐藏页面确认的中英文深浅色原生排版，自动关闭，不申请权限；检查原文完整、无自定义正文、原生按钮与默认键盘动作及屏幕内尺寸，并生成预览。
 - `bash scripts/verify-error-alert.sh` 用自动关闭的合成错误提示检查后台触发时的前台激活与焦点，不读取剪贴板。
 - `bash scripts/verify-pin-visibility.sh` 使用合成图文窗口检查最近隐藏组的恢复、窗口位置和关闭后的状态，不读取系统剪贴板。
-- `bash scripts/verify-pin-ui.sh` 检查贴图选中、工具栏、拖动及隐藏恢复，并用自动退出的普通辅助窗口验证其他应用保持前台时的文字编辑和内嵌标注，以及仅显示图片不激活、单击图片后激活 Patch 的捏合前提。不会切换全屏桌面；跨原生全屏 Space 的实际显示仍需手动验收。可用 `--build-only` 只编译。
+- `bash scripts/verify-pin-ui.sh` 检查悬浮与跨栏移动、重叠贴图与提示气泡的临时前置、离开恢复和单击保留顺序、纯图标粘贴操作的提示与焦点、文字编辑失焦保留、贴图选中、工具栏、拖动及隐藏恢复，并用自动退出的普通辅助窗口验证其他应用保持前台时的文字编辑和内嵌标注，以及仅显示图片不激活、单击图片后激活 Patch 的捏合前提。不会切换全屏桌面；跨原生全屏 Space 的实际显示仍需手动验收。可用 `--build-only` 只编译。
 - `bash scripts/verify-pin-image-geometry.sh` 用合成图检查整图等比适屏、触点缩放、超屏拖动与裁切绘制的像素一致性，不创建窗口。`bash scripts/verify-toolbar-metrics.sh` 检查 1×／2× 操作栏排布、像素对齐和不缩放图标的交互反馈，真实显示器检查只创建隐藏窗口。`verify-images.sh` 和 `verify-toolbar-motion.sh` 也支持 `--build-only`，用于先编译、再单独运行有参数保护的验证程序。
 - `bash scripts/verify-pin-gestures.sh --verify` 将合成滚动事件通过可见测试窗口投递到图片视图，检查未选中及已选中贴图的缩放；短暂显示测试小窗，不激活应用、不注入系统事件。它不替代实际触控板捏合测试。`verify-selection-ui.sh` 的 `--overlay-only` 检查各显示器覆盖层的非激活输入、跨屏焦点和取消通知，不切换真实全屏桌面。
 - 原生交互回归见 `scripts/verify-reopen.sh`、`verify-selection-ui.sh`、`verify-pin-ui.sh` 等，需要可用桌面。不要在锁屏或远程会话里把未完成的检查算作通过。
@@ -50,7 +50,7 @@ Swift 模块与源码目录统一为 `Patch`（`Sources/Patch`），测试模块
 
 `bash scripts/verify-scroll-budget.sh --verify` 用合成的 2400 像素宽 Retina 场景对比 128／256／512 MiB 预算，并验证窄图达到 60,000 像素高度。逐像素检查拼接及 PNG 编码解码往返，记录测试进程在拼接和导出阶段的累计常驻内存峰值；这些数字不代表整个应用含 OCR、标注、历史记录的总峰值。支持 `--build-only`。
 
-`bash scripts/verify-images.sh --annotation-styles` 使用合成内容及独立命名剪贴板检查标注默认样式与主动选中编辑、文字贴图字号、粗斜体及撤销、图文编辑完成自动复制、富文本贴图往返和旧偏好兼容；不读写系统通用剪贴板。
+`bash scripts/verify-images.sh --annotation-styles` 使用合成内容及独立命名剪贴板检查标注默认样式与主动选中编辑、文字贴图字号、粗斜体及撤销、图文贴图粘贴目标变化、缺少权限时的回退、图文编辑完成自动复制、富文本贴图往返和旧偏好兼容；不读写系统通用剪贴板。
 
 `bash scripts/verify-recent-content.sh --rich-text` 用合成富文本与独立剪贴板验证样式变化新增记录、相同样式去重、历史卡片预览、复制与再次贴出的样式保留，并检查原有容量和剪贴板流程。
 

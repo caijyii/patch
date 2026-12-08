@@ -49,7 +49,7 @@ private final class PatchTitleAccessory: NSTitlebarAccessoryViewController {
 
     func setTitle(_ title: String, window: NSWindow) {
         label.stringValue = title
-        label.toolTip = title
+        label.patchHoverHint = title
         if titleWindow !== window {
             NotificationCenter.default.removeObserver(self)
             titleWindow = window

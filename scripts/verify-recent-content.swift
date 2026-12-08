@@ -63,9 +63,9 @@ private struct Failure: Error { let message: String }
         let id = store.items[0].id
         let board = NSPasteboard.withUniqueName()
         defer { board.releaseGlobally() }
-        var pins: [UUID] = [], copies = 0
+        var pins: [UUID] = [], edits: [UUID] = [], copies = 0
         let history = RecentContentWindowController(store: store, pasteboard: board,
-            onCopy: { copies += 1 }, onPin: { pins.append($0.id) })
+            onCopy: { copies += 1 }, onEditImage: { edits.append($0.id) }, onPin: { pins.append($0.id) })
         defer { history.close() }
         history.showWindow(nil)
         let window = history.window!, content = window.contentView!
@@ -74,9 +74,8 @@ private struct Failure: Error { let message: String }
         func waitForUI(_ condition: () -> Bool) -> Bool {
             let deadline = Date().addingTimeInterval(2)
             while !condition() && Date() < deadline {
-                if let event = NSApp.nextEvent(matching: .any, until: Date().addingTimeInterval(0.02), inMode: .default, dequeue: true) {
-                    NSApp.sendEvent(event)
-                }
+                // Wait for the hover delay without mixing physical input into the synthetic sequence.
+                RunLoop.current.run(until: Date().addingTimeInterval(0.02))
             }
             return condition()
         }
@@ -90,7 +89,7 @@ private struct Failure: Error { let message: String }
                     .compactMap { $0 as? NSTextField }.filter { $0.identifier?.rawValue == "history.action-hint-text" }
                 return hints.count == 1 && hints.first?.stringValue == control.toolTip
             }
-            try require(shown, "The hover hint for \(control.action.debugDescription) did not appear")
+            try require(shown, "Missing \(control.toolTip ?? "") hint at \(window.convertPoint(toScreen: point)), active: \(ActionHoverHint.shared.isActive(for: control)), window visible: \(window.isVisible)")
         }
         let buttons = descendants(content).compactMap { $0 as? NSButton }.filter { $0.identifier?.rawValue == id.uuidString }
         func button(_ action: String) throws -> NSButton {
@@ -126,6 +125,35 @@ private struct Failure: Error { let message: String }
             try require(pins.count == index + 1 && pins.last == id && copies == 0 && store.items.count == 1,
                         "Image card click at \(point) did not exclusively pin the original item once")
         }
+        // Sample the inset of each button, away from its glyph, to check the immediate hover fill.
+        func insetPixel(_ button: NSButton) throws -> NSColor {
+            let bitmap = button.bitmapImageRepForCachingDisplay(in: button.bounds)!
+            button.cacheDisplay(in: button.bounds, to: bitmap)
+            guard let color = bitmap.colorAt(x: bitmap.pixelsWide / 5, y: bitmap.pixelsHigh / 2) else {
+                throw Failure(message: "Missing history button hover pixel")
+            }
+            return color
+        }
+        for action in ["editImage:", "copyItem:", "removeItem:"] {
+            let control = try button(action)
+            @MainActor func hover(_ type: NSEvent.EventType) -> NSEvent {
+                NSEvent.enterExitEvent(with: type, location: .zero, modifierFlags: [], timestamp: 0,
+                                       windowNumber: window.windowNumber, context: nil, eventNumber: 1,
+                                       trackingNumber: 0, userData: nil)!
+            }
+            control.mouseExited(with: hover(.mouseExited))
+            let idle = try insetPixel(control)
+            control.mouseEntered(with: hover(.mouseEntered))
+            let active = try insetPixel(control)
+            control.mouseExited(with: hover(.mouseExited))
+            let restored = try insetPixel(control)
+            try require(active != idle && restored == idle, "Card action did not highlight on hover and clear on exit: \(action)")
+        }
+        let edit = try button("editImage:")
+        try hoverUntilHint(edit)
+        try click(edit, at: CGPoint(x: edit.bounds.midX, y: edit.bounds.midY))
+        try require(edits == [id] && pins.count == points.count && copies == 0 && store.items.first?.id == id,
+                    "Editing an image must open that record once and preserve it")
         let copy = try button("copyItem:"), remove = try button("removeItem:")
         try hoverUntilHint(body)
         try hoverUntilHint(copy)
@@ -246,11 +274,11 @@ private struct Failure: Error { let message: String }
                         "History content overlaps the title bar or escapes native layout bounds: \(view)")
         }
     }
-    @MainActor private static func verifyActionHint(_ button: NSButton, snapshot: String) throws {
+    @MainActor private static func verifyActionHint(_ button: NSButton, snapshot: String, scope: String = "history") throws {
         func descendants(_ view: NSView) -> [NSView] { [view] + view.subviews.flatMap(descendants) }
         func bubble() -> NSView? {
             NSApp.windows.filter(\.isVisible).compactMap(\.contentView).flatMap(descendants)
-                .first { $0.identifier?.rawValue == "history.action-hint" }
+                .first { $0.identifier?.rawValue == "\(scope).action-hint" }
         }
         guard let explanation = button.toolTip, !explanation.isEmpty else { throw Failure(message: "Missing action description") }
         button.window!.makeKeyAndOrderFront(nil)
@@ -268,11 +296,33 @@ private struct Failure: Error { let message: String }
         RunLoop.current.run(until: Date().addingTimeInterval(0.4))
         try require(bubble() == nil, "A cancelled hover displayed a stale hint")
         button.mouseEntered(with: enter)
+        let pendingPoint = button.convert(CGPoint(x: button.bounds.maxX - 2, y: button.bounds.midY), to: nil)
+        let pendingMove = NSEvent.mouseEvent(with: .mouseMoved, location: pendingPoint, modifierFlags: [], timestamp: 0,
+            windowNumber: button.window!.windowNumber, context: nil, eventNumber: 1, clickCount: 0, pressure: 0)!
+        button.mouseMoved(with: pendingMove)
         RunLoop.current.run(until: Date().addingTimeInterval(0.4))
         guard let view = bubble(), let label = descendants(view).compactMap({ $0 as? NSTextField }).first else {
             throw Failure(message: "Hover did not display action hint: \(explanation)")
         }
         try require(label.stringValue == explanation, "Action hint has the wrong meaning")
+        if scope == "history", let window = button.window, let panel = view.window {
+            func checkPosition(at location: NSPoint) throws {
+                let pointer = window.convertPoint(toScreen: location)
+                let frame = panel.frame
+                let dx = max(0, frame.minX - pointer.x, pointer.x - frame.maxX)
+                let dy = max(0, frame.minY - pointer.y, pointer.y - frame.maxY)
+                try require(hypot(dx, dy) <= 24 && !frame.contains(pointer),
+                            "\(explanation): hint \(frame) is not beside the pointer \(pointer)")
+            }
+            try checkPosition(at: pendingPoint)
+            let moved = button.convert(CGPoint(x: button.bounds.minX + 2, y: button.bounds.midY), to: nil)
+            let event = NSEvent.mouseEvent(with: .mouseMoved, location: moved, modifierFlags: [], timestamp: 0,
+                windowNumber: window.windowNumber, context: nil, eventNumber: 1, clickCount: 0, pressure: 0)!
+            let original = panel.frame
+            button.mouseMoved(with: event)
+            try checkPosition(at: moved)
+            try require(panel.isVisible && panel.frame != original, "The visible hint did not follow the pointer")
+        }
         let rendered = view.window!.contentView!
         let bitmap = rendered.bitmapImageRepForCachingDisplay(in: rendered.bounds)!
         rendered.cacheDisplay(in: rendered.bounds, to: bitmap)
@@ -282,15 +332,38 @@ private struct Failure: Error { let message: String }
         try require(bubble() == nil, "Action hint remained after leaving the button")
     }
 
+    @MainActor private static func verifyFilterHints(_ control: NSSegmentedControl) throws {
+        guard let window = control.window,
+              let owner = control.trackingAreas.first(where: {
+                  $0.owner is NSObject && $0.options.contains([.activeAlways, .mouseMoved, .inVisibleRect])
+              })?.owner as? NSObject else { throw Failure(message: "Missing shared segment hint tracking") }
+        var x: CGFloat = 0
+        for index in 0..<control.segmentCount {
+            let width = control.width(forSegment: index)
+            let point = control.convert(CGPoint(x: x + width / 2, y: control.bounds.midY), to: nil)
+            let event = NSEvent.mouseEvent(with: .mouseMoved, location: point, modifierFlags: [], timestamp: 0,
+                                           windowNumber: window.windowNumber, context: nil, eventNumber: 1, clickCount: 0, pressure: 0)!
+            _ = owner.perform(NSSelectorFromString("mouseMoved:"), with: event)
+            RunLoop.current.run(until: Date().addingTimeInterval(0.42))
+            let panel = window.childWindows?.first { $0.contentView?.identifier?.rawValue == "patch.action-hint" }
+            let label = panel?.contentView?.subviews.compactMap { $0 as? NSTextField }.first
+            let expected = LF("筛选%@记录", control.label(forSegment: index)!)
+            try require(label?.stringValue == expected && panel?.ignoresMouseEvents == true,
+                        "Expected segment hint \(expected), got \(label?.stringValue ?? "nil")")
+            x += width
+        }
+        ActionHoverHint.shared.dismiss(for: control)
+    }
+
     @MainActor private static func verifyInfoBubble(_ button: NSButton, explanation: String, snapshot: String) throws {
         func descendants(_ view: NSView) -> [NSView] { [view] + view.subviews.flatMap(descendants) }
         func visibleBubble() -> NSView? {
             NSApp.windows.filter(\.isVisible).compactMap(\.contentView).flatMap(descendants)
-                .first { $0.identifier?.rawValue == "history.info-popover" }
+                .first { $0.identifier?.rawValue == "history.action-hint" }
         }
         button.window!.makeKeyAndOrderFront(nil)
         button.updateTrackingAreas()
-        try require(button.toolTip == nil && button.accessibilityLabel() == explanation && button.accessibilityHelp() == explanation,
+        try require(button.toolTip == explanation && button.accessibilityLabel() == explanation && button.accessibilityHelp() == explanation,
                     "Info must use one custom bubble and retain its accessible explanation")
         try require(button.trackingAreas.contains { $0.options.contains(.mouseEnteredAndExited) && $0.options.contains(.inVisibleRect) },
                     "Info button has no real hover tracking area")
@@ -302,12 +375,14 @@ private struct Failure: Error { let message: String }
         // Exercise the same event handlers used by AppKit tracking, without clicking the info button.
         button.mouseEntered(with: enter)
         RunLoop.current.run(until: Date().addingTimeInterval(0.05))
+        try require(visibleBubble() == nil, "Information hint skipped the shared hover delay")
+        RunLoop.current.run(until: Date().addingTimeInterval(0.4))
         guard let bubble = visibleBubble(), let label = descendants(bubble).compactMap({ $0 as? NSTextField }).first else {
-            throw Failure(message: "Hover did not immediately display the explanation")
+            throw Failure(message: "Hover did not display the shared explanation")
         }
         try require(label.stringValue == explanation, "Hover explanation is not localized")
-        try require(bubble.bounds.width == label.bounds.width + 20 && bubble.bounds.height == label.bounds.height + 14
-                    && bubble.bounds.width <= 384,
+        try require(bubble.bounds.width == label.bounds.width + 16 && bubble.bounds.height == label.bounds.height + 10
+                    && bubble.bounds.width <= 296,
                     "Info bubble has oversized fixed padding or dimensions")
         let textSize = (explanation as NSString).boundingRect(with: CGSize(width: label.bounds.width - 4, height: 1000),
             options: [.usesLineFragmentOrigin], attributes: [.font: label.font!])
@@ -328,7 +403,9 @@ private struct Failure: Error { let message: String }
                     "Info cannot receive keyboard focus")
         _ = button.accessibilityPerformPress()
         RunLoop.current.run(until: Date().addingTimeInterval(0.1))
-        try require(visibleBubble() != nil, "Accessible info press no longer opens the bubble")
+        let buttonCenter = button.window!.convertPoint(toScreen: point)
+        try require(visibleBubble()?.window?.frame.insetBy(dx: -24, dy: -24).contains(buttonCenter) == true,
+                    "Accessible info press did not open the explanation beside the button")
         button.mouseExited(with: leave)
     }
     @MainActor private static func preferences() throws {
@@ -629,6 +706,7 @@ private struct Failure: Error { let message: String }
             toolbarWindow.orderFrontRegardless()
             defer { toolbarWindow.close() }
             toolbar.layoutSubtreeIfNeeded()
+            try verifyActionHint(ordinary, snapshot: "shared-toolbar-hint-\(choice.rawValue)", scope: "patch")
             try require(toolbar.effectiveAppearance.bestMatch(from: [.aqua, .darkAqua]) == (choice == .dark ? .darkAqua : .aqua),
                         "Toolbar forces a different appearance from the app")
             let appearance = choice.appearance!
@@ -664,9 +742,10 @@ private struct Failure: Error { let message: String }
         let targetID = store.items[0].id
         let rowButtons = descendants(history.window!.contentView!).compactMap { $0 as? NSButton }
             .filter { $0.identifier?.rawValue == targetID.uuidString }
-        try require(rowButtons.count == 3, "History row must expose separate pin, copy and delete targets")
+        try require(Set(rowButtons.compactMap { $0.action.map(NSStringFromSelector) }) == ["pinItem:", "editImage:", "copyItem:", "removeItem:"],
+                    "Image card must expose pin, edit, copy and delete")
         let allButtons = descendants(history.window!.contentView!).compactMap { $0 as? NSButton }
-        for (index, meaning) in ["复制这条记录", "删除这条记录", "贴出这条记录", "清空全部记录"].enumerated() {
+        for (index, meaning) in ["复制这条记录", "删除这条记录", "贴出这条记录", "清空全部记录", "编辑图片"].enumerated() {
             guard let button = allButtons.first(where: { $0.toolTip == meaning }) else {
                 throw Failure(message: "Missing action for hover verification: \(meaning)")
             }
@@ -707,6 +786,10 @@ private struct Failure: Error { let message: String }
         try require(labels.contains("共 2 条") && !labels.contains { $0.contains("退出后") }, "Chinese header should show only its count")
         let info = descendants(history.window!.contentView!).compactMap { $0 as? NSButton }
             .first { $0.identifier?.rawValue == "history.info" }!
+        guard let filter = descendants(history.window!.contentView!).compactMap({ $0 as? NSSegmentedControl }).first else {
+            throw Failure(message: "Missing history filter")
+        }
+        try verifyFilterHints(filter)
         try verifyInfoBubble(info, explanation: "最多保留 100 条文字、20 张图片和 5 个视频。\n\n内容较大时，实际保留的数量可能会少一些。\n\n退出 Patch 后，记录会清空，视频原文件不会被删除。", snapshot: "info-hover-chinese")
 
         displayDate = Calendar.current.date(byAdding: .day, value: 1, to: displayDate)!

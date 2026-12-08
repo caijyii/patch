@@ -26,7 +26,7 @@ final class StatusBarControls: NSObject, NSMenuDelegate {
         menuButton.imagePosition = .imageOnly
         menuButton.imageScaling = .scaleProportionallyDown
         menuButton.setAccessibilityLabel("Patch")
-        menuButton.toolTip = L("patch · 截图、长截图、贴图和录屏")
+        menuButton.patchHoverHint = L("patch · 截图、长截图、贴图和录屏")
         if WindowActivationDiagnostics.shared != nil {
             clickMonitor = NSEvent.addLocalMonitorForEvents(matching: [.leftMouseDown, .rightMouseDown]) { [weak self] event in
                 MainActor.assumeIsolated {
@@ -42,6 +42,7 @@ final class StatusBarControls: NSObject, NSMenuDelegate {
 
     func remove() {
         if let clickMonitor { NSEvent.removeMonitor(clickMonitor); self.clickMonitor = nil }
+        menuButton.patchHoverHint = nil
         menu.cancelTrackingWithoutAnimation()
         if menu.delegate === self { menu.delegate = nil }
         NSStatusBar.system.removeStatusItem(item)
@@ -49,6 +50,7 @@ final class StatusBarControls: NSObject, NSMenuDelegate {
 
     func menuWillOpen(_ menu: NSMenu) {
         guard menu === self.menu else { return }
+        ActionHoverHint.shared.dismiss(for: menuButton)
         WindowActivationDiagnostics.shared?.record("status-menu.will-open")
     }
 

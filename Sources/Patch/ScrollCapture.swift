@@ -318,7 +318,7 @@ final class ScrollCaptureCoordinator: NSObject, NSWindowDelegate {
     private var lastPostedScrollAnchor: CGPoint?
     private var imageWidth = 0
     private var imageHeight = 0
-    private var statusLabel = NSTextField()
+    private var statusLabel = HoverHintLabel()
     private var dimensionsLabel = NSTextField()
     private var upButton = NSButton()
     private var downButton = NSButton()
@@ -443,7 +443,7 @@ final class ScrollCaptureCoordinator: NSObject, NSWindowDelegate {
         hudContent.addSubview(previewMaterial)
         hudContent.addSubview(previewView)
         panel.contentView = hudContent
-        statusLabel = NSTextField(labelWithString: L("正在准备首帧"))
+        statusLabel = HoverHintLabel(labelWithString: L("正在准备首帧"))
         statusLabel.font = .systemFont(ofSize: 11, weight: .medium)
         statusLabel.textColor = ToolbarPalette.ink
         statusLabel.identifier = NSUserInterfaceItemIdentifier("scroll.status")
