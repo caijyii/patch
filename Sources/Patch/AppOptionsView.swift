@@ -32,8 +32,6 @@ final class SettingsToggle: NSButton {
         let alpha: CGFloat = isEnabled ? 1 : 0.4
         NSGraphicsContext.saveGraphicsState()
         defer { NSGraphicsContext.restoreGraphicsState() }
-        let on = AppTheme.color(NSColor(srgbRed: 0.39, green: 0.51, blue: 0.43, alpha: 1),
-                                NSColor(srgbRed: 0.46, green: 0.59, blue: 0.49, alpha: 1))
         SettingsControlSurface.fill(in: effectiveAppearance, pressed: isHighlighted).withAlphaComponent(
             (isHighlighted ? 0.16 : 0.08) * alpha).setFill()
         NSBezierPath(roundedRect: track, xRadius: SettingsControlSurface.cornerRadius,
@@ -42,7 +40,7 @@ final class SettingsToggle: NSButton {
         let x = state == .on ? track.maxX - diameter - 2 : track.minX + 2
         let thumbRect = CGRect(x: x, y: track.minY + 2, width: diameter, height: diameter)
         let thumb = NSBezierPath(roundedRect: thumbRect, xRadius: 4, yRadius: 4)
-        (state == .on ? on : NSColor.secondaryLabelColor.withAlphaComponent(0.45)).withAlphaComponent(
+        (state == .on ? SettingsControlSurface.accent : NSColor.secondaryLabelColor).withAlphaComponent(
             (state == .on ? 1 : 0.45) * alpha).setFill()
         thumb.fill()
         if state == .on {

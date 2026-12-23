@@ -173,7 +173,8 @@ final class RegionSelector {
             guard let self, let view else { return false }
             let id = self.selectionID
             self.windows.forEach { $0.orderOut(nil) }
-            defer { if self.selectionID == id { self.restoreOverlays(focus: view) } }
+            var proceeding = false
+            defer { if !proceeding && self.selectionID == id { self.restoreOverlays(focus: view) } }
             if hasAnnotations {
                 let alert = NSAlert()
                 alert.messageText = L("进入长截图将清除当前标注")
@@ -185,7 +186,8 @@ final class RegionSelector {
                 NSApp.activate(ignoringOtherApps: true)
                 guard alert.runModal() == .alertFirstButtonReturn else { return false }
             }
-            return self.authorizeScroll() && self.selectionID == id
+            proceeding = self.authorizeScroll() && self.selectionID == id
+            return proceeding
         }
         view.onAction = { [weak self, weak view] action, rect, image in
             guard let self, let view, let displayID else { return }
@@ -346,8 +348,12 @@ final class RegionSelector {
         cancel()
         let id = selectionID
         if application?.isActive == false { application?.activate(options: []) }
-        // OCR consumes the frozen image; only live-capture workflows need the
-        // overlay to leave the compositor before their next step starts.
+        // Replace the selector with the scroll outline in the same event. Live
+        // samples exclude Patch panels even while the compositor is removing them.
+        if action == .scroll {
+            if selectionID == id { completion?(action, region, image) }
+            return
+        }
         let delay = action == .ocr ? 0.0 : 0.18
         DispatchQueue.main.asyncAfter(deadline: .now() + delay) { [weak self] in
             guard self?.selectionID == id else { return }
@@ -456,6 +462,8 @@ private final class SelectionView: NSView {
     private let subjects: InlineSubjectSelection
     private let chrome = SelectionChrome()
     private let toolbar = SelectionToolbar()
+    private let toolbarGrip = SelectionToolbarGrip()
+    private var manualToolbarTopLeft: CGPoint?
     private let modeSeparator = ToolbarSeparator()
     private let candidates: [CGRect]
     private let purpose: CaptureSelectionPurpose
@@ -619,6 +627,12 @@ private final class SelectionView: NSView {
             }
         }
         guard purpose.supportsAnnotations else { return }
+        toolbarGrip.onMove = { [weak self] windowPoint in
+            guard let self else { return }
+            self.manualToolbarTopLeft = windowPoint.map { self.convert($0, from: nil) }
+            self.positionToolbar(size: self.toolbar.frame.size)
+            self.window?.invalidateCursorRects(for: self)
+        }
         rectangleButton = SelectionButton(L("框选"), symbol: "rectangle.dashed") { [weak self] in self?.requestMode(.rectangle) }
         rectangleButton.toolTip = L("拖动框选截图范围（R）")
         subjectButton = SelectionButton(L("主体"), symbol: "viewfinder") { [weak self] in self?.requestMode(.subject) }
@@ -678,6 +692,11 @@ private final class SelectionView: NSView {
 
     private var imageScale: CGFloat { CGFloat(canvas.source.width) / max(1, bounds.width) }
 
+    private var availableToolbarArea: CGRect {
+        let clipped = toolbarArea.intersection(bounds)
+        return clipped.isNull || clipped.isEmpty ? bounds : clipped
+    }
+
     private func arrangeToolbar() {
         let backingScale = window?.backingScaleFactor ?? imageScale
         toolbar.configure(forBackingScaleFactor: backingScale)
@@ -685,20 +704,22 @@ private final class SelectionView: NSView {
         subjectControls.configureToolbar(forBackingScaleFactor: backingScale)
         toolbar.prepareItems([screenButton, freeButton, windowButton, cancelButton, confirmButton,
                               rectangleButton, subjectButton].compactMap { $0 } + imageActions + [modeSeparator])
-        let clipped = toolbarArea.intersection(bounds)
-        let available = clipped.isNull || clipped.isEmpty ? bounds : clipped
-        let usableWidth = min(1120, max(40, available.width - 24))
+        let available = availableToolbarArea
+        var usableWidth = min(1120, max(40, available.width - 24))
         let selectionActions: [NSView] = purpose.supportsFullScreen
             ? (selection == bounds ? [freeButton, windowButton] : [screenButton]) : []
         if purpose == .screenshot {
-            let modes: [NSView] = isSubjectOnly
-                ? [subjectButton] : [rectangleButton, subjectButton, windowButton, screenButton]
+            let leading: [NSView] = isSubjectOnly
+                ? [toolbarGrip, subjectButton] : [toolbarGrip, rectangleButton, subjectButton, windowButton, screenButton]
+            // On narrow displays, use the outer margin before wrapping the mode buttons.
+            let firstLine = SelectionToolbar.singleLineWidth(leading + [cancelButton, imageActions[0]])
+            usableWidth = max(usableWidth, min(available.width, firstLine))
             let visibleControls = screenshotMode == .subject ? subjectControls! : rectangleControls!
             let exportActions: [NSView] = imageActionButtons.dropFirst()
                 .filter { screenshotMode != .subject || ($0.0 != .scroll && $0.0 != .ocr) }
                 .map { $0.1 }
             let actions = exportActions + [cancelButton!, imageActions[0]]
-            let main = modes + [modeSeparator] + (visibleControls.rows(appendingActions: actions, maxWidth: usableWidth).first ?? [])
+            let main = leading + [modeSeparator] + (visibleControls.rows(appendingActions: actions, maxWidth: usableWidth).first ?? [])
             // The floating toolbar keeps the width established by its actions;
             // extra stickers must not stretch it across the available screen.
             let parameterWidth = min(usableWidth, SelectionToolbar.singleLineWidth(main, metrics: toolbar.metrics))
@@ -714,8 +735,22 @@ private final class SelectionView: NSView {
         toolbar.trailingActions = purpose == .screenshot ? [cancelButton, imageActions[0]] : [cancelButton, confirmButton]
         toolbar.isHidden = toolbar.rows.isEmpty
         let size = toolbar.arrange(maxWidth: usableWidth, maxHeight: available.height)
-        toolbar.frame = SelectionGeometry.toolbarFrame(selection: selection, size: size, within: available,
-                                                       backingScaleFactor: backingScale)
+        positionToolbar(size: size)
+    }
+
+    private func positionToolbar(size: CGSize) {
+        let available = availableToolbarArea
+        let scale = window?.backingScaleFactor ?? imageScale
+        if let anchor = manualToolbarTopLeft {
+            // Clamp the rendered frame, keeping the requested top-left point
+            // so collapsing a parameter row restores the original position.
+            let height = min(size.height, available.height)
+            let frame = CGRect(x: anchor.x, y: anchor.y - height, width: min(size.width, available.width), height: height)
+            toolbar.frame = SelectionGeometry.pixelAlignedFrame(frame, within: available, backingScaleFactor: scale)
+        } else {
+            toolbar.frame = SelectionGeometry.toolbarFrame(selection: selection, size: size, within: available,
+                                                           backingScaleFactor: scale)
+        }
     }
 
     override func updateTrackingAreas() {
@@ -785,7 +820,10 @@ private final class SelectionView: NSView {
     override func cursorUpdate(with event: NSEvent) {
         let point = convert(event.locationInWindow, from: nil)
         guard bounds.contains(point) else { return }
-        if !toolbar.isHidden && toolbar.frame.contains(point) { NSCursor.arrow.set(); return }
+        if !toolbar.isHidden && toolbar.frame.contains(point) {
+            (toolbar.hitTest(point) === toolbarGrip ? NSCursor.openHand : .arrow).set()
+            return
+        }
         if choosingSubjects {
             (subjects.hovered == nil ? NSCursor.crosshair : NSCursor.pointingHand).set(); return
         }

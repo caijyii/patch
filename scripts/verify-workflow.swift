@@ -173,6 +173,23 @@ import Darwin
             print("PASS: closed history releases card content and defers rebuilding until reopen, preserving the filter")
             store.addText("earliest")
             store.addImage(DemoImage.make(), pixelScale: 2)
+            let beforeEdit = store.items.map(\.id)
+            let annotate = historyViews(historyContent).compactMap { $0 as? NSButton }.first {
+                $0.action == NSSelectorFromString("editImage:")
+            }
+            annotate?.performClick(nil)
+            guard let workspace = app.windows.first(where: { $0.isVisible && $0.contentView is InlineAnnotationView }),
+                  let escape = NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: [],
+                    timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: workspace.windowNumber,
+                    context: nil, characters: "\u{1b}", charactersIgnoringModifiers: "\u{1b}", isARepeat: false, keyCode: 53) else {
+                print("FAIL: history card did not open its annotation workspace"); exit(1)
+            }
+            require(!delegate.workflowImageTools.hasPins && !CaptureWindowPolicy.includes(workspace, hidePins: false),
+                    "An unconfirmed history annotation was treated as a pin")
+            require(workspace.performKeyEquivalent(with: escape) && !workspace.isVisible
+                    && !delegate.workflowImageTools.hasPins && store.items.map(\.id) == beforeEdit,
+                    "Escape from history annotation left a pin or changed the source card")
+            print("PASS: opening a history card for annotation and pressing Escape keeps the source without a pin")
             for index in 1...4 { store.addText("text \(index)") }
             let ids = store.items.map(\.id)
             let menu = delegate.workflowMenu
@@ -191,12 +208,17 @@ import Darwin
                     "Batch must pin first five mixed records, including text and image")
             require(store.items.map(\.id) == ids, "Batch reordered or duplicated history")
             delegate.workflowImageTools.closeAll()
+            // A video or image at the top of history must not override the latest captured text.
+            let imageID = store.items.first { RecentContentStore.Filter.images.includes($0) }!.id
+            store.toggleHistoryPin(imageID)
             preferences.setPinRecentCount(1); delegate.workflowApplyOptions()
             require(batch.title == preferences.pinRecentTitle && home.tiles[.pinRecent]?.launchButton.title == preferences.pinRecentTitle,
                     "Count setting did not update the actual menu and pane titles")
             backend.fire(preferences.shortcuts[.pinRecent]!)
             let single = app.windows.filter { $0.isVisible && [L("Patch · 图片贴图"), L("Patch · 文字贴图")].contains($0.title) }
-            require(single.count == 1 && single.first?.title == L("Patch · 文字贴图"), "Batch shortcut ignored count or latest mixed content")
+            require(single.count == 1 && single.first?.title == L("Patch · 文字贴图") && store.pinnedIDs == [imageID],
+                    "Batch shortcut ignored capture order or changed history pins")
+            store.toggleHistoryPin(imageID)
             require(PreferencesStore(storage: memory).pinRecentCount == 1, "Batch size did not persist")
             delegate.workflowImageTools.closeAll()
             preferences.setPinRecentCount(20); delegate.workflowApplyOptions()

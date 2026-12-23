@@ -9,6 +9,7 @@ protocol PinActionHintWindow: AnyObject {}
 @MainActor
 protocol HoverHintObstacleProviding: AnyObject {
     var hoverHintObstacle: NSWindow? { get }
+    func allowsHoverHint(atWindowPoint point: NSPoint) -> Bool
 }
 
 @MainActor
@@ -243,6 +244,9 @@ private final class HoverHintTracking: NSObject {
             ActionHoverHint.shared.move(for: view, toWindowPoint: point)
             return
         }
+        // A covered pin's tracking event must not replace the visible pin's hint.
+        if message != nil, let owner = view.window as? HoverHintObstacleProviding,
+           !owner.allowsHoverHint(atWindowPoint: point) { return }
         hoveredText = message
         if let message {
             ActionHoverHint.shared.schedule(for: view, text: message, atWindowPoint: point)

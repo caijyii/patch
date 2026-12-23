@@ -114,6 +114,9 @@ final class RecentContentStore {
         }
     }
     private(set) var items: [Item] = []
+    // Session-only display order. Desktop batch pinning always uses items in capture order.
+    static let historyPinLimit = 4
+    private(set) var pinnedIDs: [UUID] = []
     private(set) var memoryUsage = 0
     /// Aggregate ceilings. Normal retention uses independent category quotas below.
     private(set) var limit: Int
@@ -128,8 +131,6 @@ final class RecentContentStore {
     var onChange: (() -> Void)?
     var onUserRemoval: ((Filter) -> Void)?
     private let now: () -> Date
-    private var combinedCountLimit: Int?
-    private let combinedMemoryLimit: Int?
     private var pendingVideos: [String: Task<Void, Never>] = [:]
     private var pendingVideoURLs: [String: URL] = [:]
     private var pendingVideoOrder: [String] = []
@@ -138,15 +139,15 @@ final class RecentContentStore {
     /// Explicit legacy limits add a shared ceiling, useful for small deterministic fixtures.
     /// Omitting them keeps text and images from evicting each other.
     init(limit: Int? = nil, memoryLimit: Int? = nil,
-         textLimit: Int = 100, imageLimit: Int = 20, videoLimit: Int = 5,
+         textLimit: Int = 30, imageLimit: Int = 20, videoLimit: Int = 5,
          textMemoryLimit: Int = 8 * 1024 * 1024, imageMemoryLimit: Int = 128 * 1024 * 1024,
          videoMemoryLimit: Int = 8 * 1024 * 1024,
          now: @escaping () -> Date = Date.init) {
         self.textLimit = max(1, textLimit)
         self.imageLimit = max(1, imageLimit)
         self.videoLimit = max(1, videoLimit)
-        combinedCountLimit = limit.map { max(1, $0) }
-        combinedMemoryLimit = memoryLimit.map { max(1, $0) }
+        let combinedCountLimit = limit.map { max(1, $0) }
+        let combinedMemoryLimit = memoryLimit.map { max(1, $0) }
         self.textMemoryLimit = min(max(1, textMemoryLimit), combinedMemoryLimit ?? Int.max)
         self.imageMemoryLimit = min(max(1, imageMemoryLimit), combinedMemoryLimit ?? Int.max)
         self.videoMemoryLimit = min(max(1, videoMemoryLimit), combinedMemoryLimit ?? Int.max)
@@ -157,7 +158,7 @@ final class RecentContentStore {
     deinit { pendingVideos.values.forEach { $0.cancel() } }
     /// Retains the legacy explicit shared-count override; the app uses category quotas.
     func setLimit(_ value: Int) {
-        limit = max(1, value); combinedCountLimit = limit; trim(); onChange?()
+        limit = max(1, value); trim(); onChange?()
     }
     func addText(_ text: String) {
         guard !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }
@@ -204,6 +205,21 @@ final class RecentContentStore {
         insert(.init(id: UUID(), fingerprint: fingerprint, content: .image(data, pixelSize, validScale),
                      memoryCost: cost, date: now(), thumbnail: thumbnail))
     }
+    func isPinned(_ id: UUID) -> Bool { pinnedIDs.contains(id) }
+    func toggleHistoryPin(_ id: UUID) {
+        guard items.contains(where: { $0.id == id }) else { return }
+        if let index = pinnedIDs.firstIndex(of: id) {
+            pinnedIDs.remove(at: index)
+        } else if pinnedIDs.count < Self.historyPinLimit {
+            pinnedIDs.insert(id, at: 0)
+        } else {
+            notice = "最多置顶 4 条记录，请先取消一条置顶。"
+            onChange?()
+            return
+        }
+        notice = nil
+        onChange?()
+    }
     func remove(_ id: UUID) {
         // Only cancel updates to the deleted video; unrelated pending copies survive.
         if let item = items.first(where: { $0.id == id }), case .video(let reference) = item.content {
@@ -215,18 +231,37 @@ final class RecentContentStore {
             }
         }
         onUserRemoval?(.all)
+        if isPinned(id) { pinnedIDs.removeAll { $0 == id }; notice = nil }
         items.removeAll { $0.id == id }; recalculate(); onChange?()
     }
     func clear(_ filter: Filter = .all) {
         if filter == .all || filter == .videos { cancelPendingVideos() }
-        items.removeAll(where: filter.includes)
+        let pins = pinnedIDs
+        items.removeAll { filter.includes($0) && !pins.contains($0.id) }
         recalculate(); notice = nil
         onUserRemoval?(filter)
         onChange?()
     }
-    private func insert(_ item: Item) {
+    func endSession() {
+        pinnedIDs.removeAll()
+        clear()
+    }
+    private func insert(_ item: Item, replacing oldID: UUID? = nil) {
         // Recopying or repinning an existing item neither duplicates it nor changes recency.
         guard !items.contains(where: { $0.fingerprint == item.fingerprint }) else { return }
+        // Reject before trimming so a blocked copy never evicts other, usable records.
+        if !pinnedIDs.isEmpty {
+            let protected = items.filter { isPinned($0.id) && $0.id != oldID }
+            for quota in quotas where quota.filter.includes(item) {
+                let matching = protected.filter(quota.filter.includes)
+                if matching.count >= quota.count || matching.reduce(0, { $0 + $1.memoryCost }) > quota.bytes - item.memoryCost {
+                    notice = "剩余容量不足，这条内容未收录。请先取消部分置顶。"
+                    onChange?()
+                    return
+                }
+            }
+        }
+        if let oldID { items.removeAll { $0.id == oldID } }
         notice = nil
         let index = items.firstIndex { $0.date <= item.date } ?? items.endIndex
         items.insert(item, at: index); trim(); onChange?()
@@ -253,13 +288,14 @@ final class RecentContentStore {
             self.pendingVideoOrder.removeAll { $0 == fingerprint }
             guard reference.isAvailable else { return }
             guard reference.memoryCost <= self.videoMemoryLimit else { self.oversized(); return }
-            // A saved-over file replaces its stale thumbnail, rather than producing two cards.
-            self.items.removeAll { item in
+            // Refresh a replaced file in its existing history pin, preserving its position.
+            let previous = self.items.first { item in
                 if case .video(let old) = item.content { return old.url.standardizedFileURL == url.standardizedFileURL }
                 return false
             }
-            self.insert(.init(id: UUID(), fingerprint: fingerprint, content: .video(reference),
-                memoryCost: reference.memoryCost, date: date, thumbnail: reference.thumbnail))
+            let id = previous.flatMap { self.isPinned($0.id) ? $0.id : nil } ?? UUID()
+            self.insert(.init(id: id, fingerprint: fingerprint, content: .video(reference),
+                memoryCost: reference.memoryCost, date: date, thumbnail: reference.thumbnail), replacing: previous?.id)
         }
     }
     private func cancelPendingVideos() {
@@ -267,25 +303,22 @@ final class RecentContentStore {
         pendingVideos.values.forEach { $0.cancel() }
         pendingVideos.removeAll(); pendingVideoURLs.removeAll(); pendingVideoOrder.removeAll()
     }
-    private func trim() {
-        trim(.text, countLimit: textLimit, byteLimit: textMemoryLimit)
-        trim(.images, countLimit: imageLimit, byteLimit: imageMemoryLimit)
-        trim(.videos, countLimit: videoLimit, byteLimit: videoMemoryLimit)
-        recalculate()
-        while items.count > (combinedCountLimit ?? Int.max) || memoryUsage > (combinedMemoryLimit ?? Int.max) {
-            guard let last = items.popLast() else { break }
-            memoryUsage -= last.memoryCost
-        }
+    private var quotas: [(filter: Filter, count: Int, bytes: Int)] {
+        [(.text, textLimit, textMemoryLimit), (.images, imageLimit, imageMemoryLimit),
+         (.videos, videoLimit, videoMemoryLimit), (.all, limit, memoryLimit)]
     }
-    private func trim(_ filter: Filter, countLimit: Int, byteLimit: Int) {
-        let matching = items.filter(filter.includes)
-        var count = matching.count
-        var cost = matching.reduce(0) { $0 + $1.memoryCost }
-        while count > countLimit || cost > byteLimit {
-            guard let index = items.lastIndex(where: filter.includes) else { break }
-            cost -= items.remove(at: index).memoryCost
-            count -= 1
+    private func trim() {
+        for quota in quotas {
+            let matching = items.filter(quota.filter.includes)
+            var count = matching.count
+            var cost = matching.reduce(0) { $0 + $1.memoryCost }
+            while count > quota.count || cost > quota.bytes {
+                guard let index = items.lastIndex(where: { quota.filter.includes($0) && !isPinned($0.id) }) else { break }
+                cost -= items.remove(at: index).memoryCost
+                count -= 1
+            }
         }
+        recalculate()
     }
     private func recalculate() { memoryUsage = items.reduce(0) { $0 + $1.memoryCost } }
     private func digest(_ data: Data) -> String { SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined() }

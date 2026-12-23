@@ -3,6 +3,8 @@
 import AppKit
 
 enum SettingsControlSurface {
+    static let accent = AppTheme.color(NSColor(srgbRed: 0.39, green: 0.51, blue: 0.43, alpha: 1),
+                                       NSColor(srgbRed: 0.46, green: 0.59, blue: 0.49, alpha: 1))
     static func fill(in appearance: NSAppearance, pressed: Bool) -> NSColor {
         let dark = appearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
         return NSColor(calibratedWhite: dark ? 1 : 0, alpha: pressed ? 0.16 : 0.08)

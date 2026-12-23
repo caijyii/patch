@@ -1,6 +1,6 @@
 # Patch
 
-[![Version: 0.1.6](https://img.shields.io/badge/Version-0.1.6-6B8E6E?style=flat)](https://github.com/caijyii/patch/releases/tag/v0.1.6)
+[![Version: 0.1.7](https://img.shields.io/badge/Version-0.1.7-6B8E6E?style=flat)](https://github.com/caijyii/patch/releases/tag/v0.1.7)
 [![Platform: macOS 15+](https://img.shields.io/badge/Platform-macOS%2015%2B-607D8B?style=flat)](docs/install.md)
 [![Architecture: Apple Silicon](https://img.shields.io/badge/Architecture-Apple%20Silicon-607D8B?style=flat)](docs/install.md)
 [![License: MIT](https://img.shields.io/badge/License-MIT-6B8E6E?style=flat)](LICENSE)
@@ -19,7 +19,7 @@
 - **桌面贴图**：在桌面上显示图片或可编辑文字，支持图片缩放及贴图隐藏、恢复。
 - **文字识别**：识别并复制截图中的中英文文字。
 - **主体截图**：识别图像主体，导出透明 PNG。
-- **剪贴记录**：查看、筛选和复制最近的图片、文字与视频文件引用。
+- **剪贴记录**：查看、筛选和复制最近的图片、文字与视频文件引用，最多可置顶 4 条，退出后清空。
 - **自定义快捷键**：每项功能最多两组快捷键。
 
 内容在本机处理，无账户、广告或云上传。支持简体中文和英文，以及跟随系统、浅色和深色外观。
@@ -30,7 +30,7 @@
 
 ### 直接下载
 
-从[最新正式版 v0.1.6](https://github.com/caijyii/patch/releases/tag/v0.1.6) 下载 **DMG**（推荐）或 ZIP。打开 DMG 或解压 ZIP 后，将 `Patch.app` 拖入「应用程序」。安装无需开发工具。发布页的 `Source code` 供从源码构建时使用。
+从[最新正式版 v0.1.7](https://github.com/caijyii/patch/releases/tag/v0.1.7) 下载 **DMG**（推荐）或 ZIP。打开 DMG 或解压 ZIP 后，将 `Patch.app` 拖入「应用程序」。安装无需开发工具。发布页的 `Source code` 供从源码构建时使用。
 
 ### 让 Agent 安装
 

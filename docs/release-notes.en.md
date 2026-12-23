@@ -1,6 +1,17 @@
-# Patch 0.1.6
+# Patch 0.1.7
 
 [简体中文](release-notes.md) · [English](release-notes.en.md)
+
+- Keep up to four items at the top of clipboard history, with the most recently pinned first. Clear keeps them until you quit. Text history now holds up to 30 items, and switching categories is smoother.
+- Annotate images directly from clipboard history. Cancel closes the workspace. Finish copies the result and pins it to the desktop, keeping the original record.
+- Use Copy and Paste on desktop pins. Hovering over overlapping pins is more stable, and moving away restores the previous order.
+- Annotation workspaces open centered on the current display. Drag the header to move them. Exports add padding where annotations extend past the image. Drag the six-dot handle to move screenshot and scrolling capture toolbars, or double-click to restore automatic placement.
+- Reduced delays when starting a capture and stitching manually scrolled content. Scrolling captures show the selection sooner and exclude the border and toolbar from the first frame.
+- Smaller app and installers, with the same vector sticker quality.
+
+Requires a Mac with Apple silicon and macOS 15 or later. Save important pins and clipboard records before quitting the old version and replacing Patch.app. The app is ad-hoc signed and has not been notarized by Apple. [Installation guide](install.en.md)
+
+## Patch 0.1.6
 
 - Starting a screenshot from the main window now opens the selection on the current desktop when Patch automatically hides its window, avoiding a jump to another full-screen app.
 - Click anywhere on an image card in clipboard history to pin the original image, including transparent pixels and the checkerboard margins around the thumbnail.

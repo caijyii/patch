@@ -164,6 +164,70 @@ extension ImageToolsOCRController {
             try require(inFront(secondWindow, of: textWindow) && !textHUD.isVisible,
                         "Leaving the toolbar must restore the previous pin order")
         }
+        await check("three unselected pins keep a single hover owner at the same overlapping point") {
+            let pins = (0..<3).map { _ in ImageToolsPinController(image: source, preferences: store, anchor: anchor) }
+            defer { pins.forEach { $0.close() } }
+            let windows = pins.map { $0.window! }
+            for (index, window) in windows.enumerated() {
+                window.setFrameOrigin(anchor + CGSize(width: 36 * index, height: -100))
+                window.orderFrontRegardless()
+            }
+            await settle()
+            let overlap = CGPoint(x: anchor.x + 120, y: anchor.y)
+            try require(windows.allSatisfy { $0.frame.contains(overlap) } && pins.allSatisfy { !$0.nativeSelected },
+                        "Expected three overlapping pins without selection")
+            @MainActor func order() -> [Int] {
+                ImageToolsPinController.orderedPinWindows.compactMap { windows.firstIndex(of: $0) }
+            }
+            @MainActor func enter(_ index: Int, at point: CGPoint) {
+                let window = windows[index]
+                pins[index].mouseEntered(with: hoverEvent(.mouseEntered, in: window, at: window.convertPoint(fromScreen: point)))
+            }
+            let original = [2, 1, 0]
+            try require(order() == original, "Unstable initial stack")
+            // Deliver overlapping tracking callbacks in different orders, without moving the pointer.
+            var trace: [[Int]] = []
+            for index in [1, 2, 0, 1, 2] {
+                enter(index, at: overlap)
+                trace.append(order())
+            }
+            try require(trace.allSatisfy { $0 == original }, "Covered pins changed the order at a fixed point: \(trace)")
+            try require(pins.map { $0.nativeHUD?.isVisible } == [false, false, true], "Only the top toolbar should appear")
+            guard let body = pins[2].nativeDragView, let covered = pins[1].nativeDragView,
+                  let tracker = covered.trackingAreas.compactMap(\.owner).first(where: {
+                      String(describing: type(of: $0)).contains("HoverHintTracking")
+                  }) as? NSObject else { throw PinUIFailure(description: "Missing overlapping hint fixture") }
+            ActionHoverHint.shared.schedule(for: body, text: body.patchHoverHint!, atWindowPoint: windows[2].convertPoint(fromScreen: overlap))
+            let stale = hoverEvent(.mouseEntered, in: windows[1], at: windows[1].convertPoint(fromScreen: overlap))
+            _ = tracker.perform(NSSelectorFromString("mouseEntered:"), with: stale)
+            try require(ActionHoverHint.shared.isActive(for: body), "A covered pin replaced the visible pin's gesture hint")
+            let exposed = CGPoint(x: anchor.x + 15, y: anchor.y)
+            pins[2].mouseExited(with: hoverEvent(.mouseExited, in: windows[2], at: windows[2].convertPoint(fromScreen: exposed)))
+            enter(0, at: exposed)
+            try require(order() == [0, 2, 1], "Exposed back pin did not come forward")
+            for index in [1, 2, 1] { enter(index, at: overlap) }
+            try await Task.sleep(nanoseconds: 320_000_000)
+            try require(order() == [0, 2, 1] && pins.map { $0.nativeHUD?.isVisible } == [true, false, false]
+                        && pins.allSatisfy { !$0.nativeSelected }, "Covered pins displaced the temporarily raised pin")
+            pins[0].mouseExited(with: hoverEvent(.mouseExited, in: windows[0], at: NSPoint(x: -20, y: 30)))
+            try await Task.sleep(nanoseconds: 320_000_000)
+            try require(order() == original && pins.allSatisfy { $0.nativeHUD?.isVisible == false },
+                        "Leaving the overlap did not restore the stack and hide all toolbars")
+        }
+        await check("transparent parts of a pin leave the underlying hover target exposed") {
+            let cutout = ImageToolsPinController(image: whitePinFixture(transparentTop: true), preferences: store, anchor: anchor)
+            defer { cutout.close(); firstWindow.orderOut(nil) }
+            firstWindow.orderFrontRegardless()
+            cutout.window!.orderFrontRegardless()
+            let clear = NSPoint(x: 120, y: 140)
+            let filled = NSPoint(x: 120, y: 40)
+            cutout.mouseEntered(with: hoverEvent(.mouseEntered, in: cutout.window!, at: clear))
+            try require(cutout.nativeHUD?.isVisible == false, "Transparent pixels claimed the hover")
+            first.mouseEntered(with: hoverEvent(.mouseEntered, in: firstWindow, at: filled))
+            try require(first.nativeHUD?.isVisible == false, "Opaque pixels exposed a covered pin")
+            first.mouseEntered(with: hoverEvent(.mouseEntered, in: firstWindow, at: clear))
+            try require(first.nativeHUD?.isVisible == true, "Transparent pixels blocked the visible pin")
+        }
         firstWindow.orderFrontRegardless()
         NSApp.activate(ignoringOtherApps: true)
         firstWindow.makeKey()
@@ -425,12 +489,16 @@ extension ImageToolsOCRController {
             @MainActor func order() -> [Int] {
                 (NSWindow.windowNumbers(options: []) ?? []).map(\.intValue).filter(ids.contains)
             }
-            for window in windows { window.orderFrontRegardless() }
+            // Keep the left strip of each pin exposed on either side of the display.
+            for (index, window) in windows.enumerated() {
+                window.setFrameOrigin(anchor + CGSize(width: 36 * index, height: -100))
+                window.orderFrontRegardless()
+            }
             let original = Array(ids.reversed())
             try require(order() == original, "Missing three-pin stack")
             back.mouseEntered(with: hoverEvent(.mouseEntered, in: windows[0]))
             back.mouseExited(with: hoverEvent(.mouseExited, in: windows[0]))
-            middle.mouseEntered(with: hoverEvent(.mouseEntered, in: windows[1], at: NSPoint(x: 12, y: 12)))
+            middle.mouseEntered(with: hoverEvent(.mouseEntered, in: windows[1], at: NSPoint(x: 12, y: 100)))
             try require(order() == [ids[1], ids[2], ids[0]], "Switching hover saved an already promoted order")
             var receivedOCR = false
             middle.onOCR = { _ in receivedOCR = true }
@@ -466,12 +534,12 @@ extension ImageToolsOCRController {
     private static func require(_ condition: @autoclosure () -> Bool, _ message: String) throws {
         if !condition() { throw PinUIFailure(description: message) }
     }
-    private static func whitePinFixture() -> CGImage {
+    private static func whitePinFixture(transparentTop: Bool = false) -> CGImage {
         let context = CGContext(data: nil, width: 260, height: 180, bitsPerComponent: 8,
                                 bytesPerRow: 0, space: CGColorSpaceCreateDeviceRGB(),
                                 bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue)!
         context.setFillColor(CGColor(gray: 1, alpha: 1))
-        context.fill(CGRect(x: 0, y: 0, width: 260, height: 180))
+        context.fill(CGRect(x: 0, y: 0, width: 260, height: transparentTop ? 90 : 180))
         return context.makeImage()!
     }
     @MainActor private static func verifyOutlinePixels(_ pin: ImageToolsPinController, selected: Bool, output: URL?) throws {

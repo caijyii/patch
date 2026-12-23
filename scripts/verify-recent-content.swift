@@ -49,11 +49,32 @@ private struct Failure: Error { let message: String }
         try clipboard()
         try themesAndWindows()
         try englishHistory()
+        try pinnedHistory()
         try filteringAndScrollers()
         try textHistoryActions()
         try imageCardClicks()
         print("PASS: recent content, clipboard lifecycle, preference migration and appearance verification completed")
     }
+    @MainActor private static func click(_ control: NSControl, at point: CGPoint) throws {
+        guard let window = control.window, let content = window.contentView else { throw Failure(message: "Missing control window") }
+        let location = control.convert(point, to: nil)
+        func event(_ type: NSEvent.EventType) -> NSEvent {
+            NSEvent.mouseEvent(with: type, location: location, modifierFlags: [], timestamp: ProcessInfo.processInfo.systemUptime,
+                windowNumber: window.windowNumber, context: nil, eventNumber: 1, clickCount: 1, pressure: 1)!
+        }
+        let down = event(.leftMouseDown)
+        try require(content.hitTest(control.convert(point, to: content.superview)) === control,
+                    "Another view intercepted \(control.action.debugDescription) at \(point)")
+        try require(control.cell!.hitTest(for: down, in: control.bounds, of: control).contains(.trackableArea),
+                    "Control cell did not accept \(control.action.debugDescription) at \(point)")
+        // Dequeue both events so AppKit's popover dismissal gets the same first click as the control.
+        NSApp.postEvent(event(.leftMouseUp), atStart: true)
+        NSApp.postEvent(down, atStart: true)
+        while let next = NSApp.nextEvent(matching: [.leftMouseDown, .leftMouseUp], until: Date(), inMode: .default, dequeue: true) {
+            NSApp.sendEvent(next)
+        }
+    }
+
     @MainActor private static func imageCardClicks() throws {
         NSApp.setActivationPolicy(.accessory)
         NSApp.finishLaunching()
@@ -98,24 +119,6 @@ private struct Failure: Error { let message: String }
             }
             return button
         }
-        func click(_ control: NSButton, at point: CGPoint) throws {
-            let location = control.convert(point, to: nil)
-            func event(_ type: NSEvent.EventType) -> NSEvent {
-                NSEvent.mouseEvent(with: type, location: location, modifierFlags: [], timestamp: ProcessInfo.processInfo.systemUptime,
-                    windowNumber: window.windowNumber, context: nil, eventNumber: 1, clickCount: 1, pressure: 1)!
-            }
-            let down = event(.leftMouseDown)
-            try require(content.hitTest(control.convert(point, to: content.superview)) === control,
-                        "Another view intercepted \(control.action.debugDescription) at \(point)")
-            try require(control.cell!.hitTest(for: down, in: control.bounds, of: control).contains(.trackableArea),
-                        "Button cell did not accept \(control.action.debugDescription) at \(point)")
-            // Dequeue both events so AppKit's popover dismissal gets the same first click as the control.
-            NSApp.postEvent(event(.leftMouseUp), atStart: true)
-            NSApp.postEvent(down, atStart: true)
-            while let next = NSApp.nextEvent(matching: [.leftMouseDown, .leftMouseUp], until: Date(), inMode: .default, dequeue: true) {
-                NSApp.sendEvent(next)
-            }
-        }
         let body = try button("pinItem:"), bounds = body.bounds
         let points = [CGPoint(x: 18, y: 80), CGPoint(x: bounds.maxX - 18, y: 80), // checkerboard gutters
                       CGPoint(x: bounds.midX - 20, y: 80), CGPoint(x: bounds.midX, y: 80), // clear / opaque pixels
@@ -134,7 +137,7 @@ private struct Failure: Error { let message: String }
             }
             return color
         }
-        for action in ["editImage:", "copyItem:", "removeItem:"] {
+        for action in ["toggleHistoryPin:", "editImage:", "copyItem:", "removeItem:"] {
             let control = try button(action)
             @MainActor func hover(_ type: NSEvent.EventType) -> NSEvent {
                 NSEvent.enterExitEvent(with: type, location: .zero, modifierFlags: [], timestamp: 0,
@@ -150,6 +153,10 @@ private struct Failure: Error { let message: String }
             try require(active != idle && restored == idle, "Card action did not highlight on hover and clear on exit: \(action)")
         }
         let edit = try button("editImage:")
+        let annotate = SelectionButton(L("标注"), symbol: SelectionButton.annotationSymbol) {}
+        try require(edit.toolTip == annotate.toolTip && edit.image?.tiffRepresentation == annotate.image?.tiffRepresentation
+                    && edit.accessibilityLabel() == LF("标注图片：%@", store.items[0].title),
+                    "History image annotation must match the pin action and identify the image")
         try hoverUntilHint(edit)
         try click(edit, at: CGPoint(x: edit.bounds.midX, y: edit.bounds.midY))
         try require(edits == [id] && pins.count == points.count && copies == 0 && store.items.first?.id == id,
@@ -210,9 +217,9 @@ private struct Failure: Error { let message: String }
                                 && !views.compactMap({ $0 as? NSButton }).contains { $0.action == NSSelectorFromString("pasteItem:") },
                                 "Removed direct-paste controls, target or permission reminder remain")
                     let actions = views.compactMap { $0 as? NSButton }.filter { $0.identifier?.rawValue == item.id.uuidString }
-                    try require(actions.count == 3 && Set(actions.compactMap { $0.action.map(NSStringFromSelector) })
-                                == Set(["pinItem:", "copyItem:", "removeItem:"]),
-                                "Text history must expose only pin, copy and delete actions")
+                    try require(actions.count == 4 && Set(actions.compactMap { $0.action.map(NSStringFromSelector) })
+                                == Set(["pinItem:", "toggleHistoryPin:", "copyItem:", "removeItem:"]),
+                                "Text history must expose desktop pin, history pin, copy and delete actions")
                     let copy = try button("copyItem:"), remove = try button("removeItem:")
                     try require(copy.toolTip == L("复制这条记录") && remove.toolTip == L("删除这条记录"),
                                 "Retained text actions lost localized hover hints")
@@ -240,6 +247,40 @@ private struct Failure: Error { let message: String }
     private static func require(_ condition: @autoclosure () -> Bool, _ message: String) throws {
         if !condition() { throw Failure(message: message) }
     }
+    @MainActor private static func verifyCardFeedback(_ button: NSButton) throws {
+        func event(_ type: NSEvent.EventType) -> NSEvent {
+            NSEvent.enterExitEvent(with: type, location: button.convert(CGPoint(x: 30, y: 30), to: nil),
+                modifierFlags: [], timestamp: 0, windowNumber: button.window!.windowNumber, context: nil,
+                eventNumber: 1, trackingNumber: 0, userData: nil)!
+        }
+        func sample() throws -> (edge: NSColor, fill: NSColor) {
+            let bitmap = button.bitmapImageRepForCachingDisplay(in: button.bounds)!
+            button.cacheDisplay(in: button.bounds, to: bitmap)
+            // The 1 pt stroke is centered 2 pt inside the card. The preview starts at 12 pt.
+            let scale = CGFloat(bitmap.pixelsWide) / button.bounds.width
+            guard let rgb = bitmap.converting(to: .sRGB, renderingIntent: .default),
+                  let edge = rgb.colorAt(x: Int(2 * scale), y: rgb.pixelsHigh / 2),
+                  let fill = rgb.colorAt(x: Int(7 * scale), y: rgb.pixelsHigh / 2) else {
+                throw Failure(message: "Cannot sample history card")
+            }
+            return (edge, fill)
+        }
+        button.mouseExited(with: event(.mouseExited))
+        let idle = try sample()
+        button.mouseEntered(with: event(.mouseEntered))
+        let hover = try sample()
+        button.highlight(true)
+        let pressed = try sample()
+        button.highlight(false)
+        button.mouseExited(with: event(.mouseExited))
+        let restored = try sample()
+        try require(abs(idle.edge.greenComponent - idle.fill.greenComponent) < 0.26,
+                    "Default history card border is too strong")
+        try require(hover.edge.greenComponent > max(hover.edge.redComponent, hover.edge.blueComponent) + 0.025
+                    && hover.fill != idle.fill, "History card hover must show a green border and tint")
+        try require(pressed.edge != hover.edge && pressed.fill != hover.fill && restored == idle,
+                    "History card press or pointer exit did not update both border and background")
+    }
     @MainActor private static func verifyCardFooter(_ card: NSView) throws {
         guard let metadata = card.subviews.compactMap({ $0 as? NSTextField }).first(where: {
             $0.identifier?.rawValue.hasPrefix("history.metadata.") == true
@@ -248,6 +289,15 @@ private struct Failure: Error { let message: String }
         }), let remove = card.subviews.compactMap({ $0 as? NSButton }).first(where: {
             $0.action == NSSelectorFromString("removeItem:")
         }) else { throw Failure(message: "Card footer is missing metadata or actions") }
+        let actions = card.subviews.compactMap { $0 as? NSButton }.filter { $0.action != NSSelectorFromString("pinItem:") }
+            .sorted { $0.frame.minX < $1.frame.minX }
+        try require(actions.first?.action == NSSelectorFromString("toggleHistoryPin:")
+                    && actions[0].frame.minX >= metadata.frame.maxX + 8,
+                    "Pin to Top is missing or overlaps the caption")
+        for (left, right) in zip(actions, actions.dropFirst()) {
+            try require(left.frame.maxX + 4 <= right.frame.minX && left.frame.midY == right.frame.midY,
+                        "History footer actions overlap or are not aligned")
+        }
         for button in card.subviews.compactMap({ $0 as? NSButton }) where !button.isHidden {
             try require(!(button.toolTip ?? "").isEmpty, "Card action lacks a hover hint, including delete")
         }
@@ -355,6 +405,44 @@ private struct Failure: Error { let message: String }
         ActionHoverHint.shared.dismiss(for: control)
     }
 
+    @MainActor private static func verifyFilterClicks(_ filter: NSSegmentedControl, cardCount: () -> Int) throws {
+        guard let window = filter.window else { throw Failure(message: "No history window for filter clicks") }
+        window.makeKeyAndOrderFront(nil)
+        window.contentView?.layoutSubtreeIfNeeded()
+        let widths = (0..<filter.segmentCount).map { filter.width(forSegment: $0) }
+        func trackColor() throws -> NSColor {
+            guard let bitmap = filter.bitmapImageRepForCachingDisplay(in: filter.bounds) else {
+                throw Failure(message: "Missing filter rendering")
+            }
+            filter.cacheDisplay(in: filter.bounds, to: bitmap)
+            guard let color = bitmap.colorAt(x: bitmap.pixelsWide - 10, y: bitmap.pixelsHigh / 2) else {
+                throw Failure(message: "Missing unselected track color")
+            }
+            return color
+        }
+        let idle = try trackColor()
+        filter.isHighlighted = true
+        let pressed = try trackColor()
+        filter.isHighlighted = false
+        try require(pressed == idle, "Pressing the filter must not flash the entire track")
+        for (index, count) in [(1, 3), (2, 9), (3, 0), (0, 12)] {
+            let x = widths.prefix(index).reduce(0, +)
+            let point = CGPoint(x: x + widths[index] / 2, y: filter.bounds.midY)
+            try click(filter, at: point)
+            try require(filter.selectedSegment == index && cardCount() == count,
+                        "Expected segment \(index) and \(count) cards, got \(filter.selectedSegment) and \(cardCount()) at \(point), filter \(filter.frame), key \(window.isKeyWindow)")
+            guard let bitmap = filter.bitmapImageRepForCachingDisplay(in: filter.bounds) else {
+                throw Failure(message: "Missing filter rendering")
+            }
+            filter.cacheDisplay(in: filter.bounds, to: bitmap)
+            let scale = CGFloat(bitmap.pixelsWide) / filter.bounds.width
+            let sample = bitmap.converting(to: .sRGB, renderingIntent: .default)?
+                .colorAt(x: Int((x + 7) * scale), y: bitmap.pixelsHigh / 2)
+            try require(sample.map { $0.greenComponent > $0.redComponent + 0.06 && $0.greenComponent > $0.blueComponent + 0.04 } == true,
+                        "The settings accent did not follow the selected segment \(index)")
+        }
+    }
+
     @MainActor private static func verifyInfoBubble(_ button: NSButton, explanation: String, snapshot: String) throws {
         func descendants(_ view: NSView) -> [NSView] { [view] + view.subviews.flatMap(descendants) }
         func visibleBubble() -> NSView? {
@@ -417,7 +505,7 @@ private struct Failure: Error { let message: String }
         let restored = PreferencesStore(storage: storage)
         try require(restored.appearancePreference == .dark, "User appearance did not persist")
         let session = RecentContentStore()
-        try require(session.items.isEmpty && session.textLimit == 100 && session.imageLimit == 20 && session.videoLimit == 5,
+        try require(session.items.isEmpty && session.textLimit == 30 && session.imageLimit == 20 && session.videoLimit == 5,
                     "A new session inherited content or incorrect category limits")
         let keys = Set((try JSONSerialization.jsonObject(with: storage.data!) as! [String: Any]).keys)
         try require(keys == ["version", "annotations", "shortcuts", "appearance"], "Removed controls or content were persisted")
@@ -721,6 +809,32 @@ private struct Failure: Error { let message: String }
             }
             let first = luminance(foreground), second = luminance(background)
             try require((max(first, second) + 0.05) / (min(first, second) + 0.05) >= 4.5, "Toolbar text contrast is too low")
+            let content = history.window!.contentView!
+            let bodies = descendants(content).compactMap { $0 as? NSButton }.filter { $0.action == NSSelectorFromString("pinItem:") }
+            try require(bodies.count == store.items.count, "Missing image or text card")
+            for body in bodies { try verifyCardFeedback(body) }
+            print("PASS: \(choice.rawValue) image and text cards show subtle borders, green hover, press and pointer exit")
+            guard let filter = content.subviews.compactMap({ $0 as? NSSegmentedControl }).first else {
+                throw Failure(message: "Missing history filter")
+            }
+            let header = CGRect(x: 0, y: filter.frame.minY - 12, width: content.bounds.width, height: filter.frame.height + 24)
+            guard let preview = content.bitmapImageRepForCachingDisplay(in: header) else {
+                throw Failure(message: "Cannot render history header")
+            }
+            let scale = CGFloat(preview.pixelsWide) / header.width
+            appearance.performAsCurrentDrawingAppearance {
+                content.cacheDisplay(in: header, to: preview)
+            }
+            // Convert the bitmap first. colorAt alone labels the display's RGB values as generic RGB.
+            guard let srgb = preview.converting(to: .sRGB, renderingIntent: .default),
+                  let fill = srgb.colorAt(x: Int((filter.frame.minX + 7) * scale), y: srgb.pixelsHigh / 2) else {
+                throw Failure(message: "Cannot sample the selected filter")
+            }
+            let contrast = 1.05 / (luminance(fill) + 0.05)
+            try require(contrast >= 4.5, "Selected filter contrast is too low in \(choice.rawValue): \(contrast)")
+            print("PASS: \(choice.rawValue) filter contrast \(String(format: "%.2f", contrast)):1")
+            try preview.representation(using: .png, properties: [:])!.write(to:
+                URL(fileURLWithPath: CommandLine.arguments[1]).appendingPathComponent("history-header-\(choice.rawValue).png"))
             if let bitmap = toolbar.bitmapImageRepForCachingDisplay(in: toolbar.bounds) {
                 toolbar.cacheDisplay(in: toolbar.bounds, to: bitmap)
                 try bitmap.representation(using: .png, properties: [:])!.write(to:
@@ -742,10 +856,10 @@ private struct Failure: Error { let message: String }
         let targetID = store.items[0].id
         let rowButtons = descendants(history.window!.contentView!).compactMap { $0 as? NSButton }
             .filter { $0.identifier?.rawValue == targetID.uuidString }
-        try require(Set(rowButtons.compactMap { $0.action.map(NSStringFromSelector) }) == ["pinItem:", "editImage:", "copyItem:", "removeItem:"],
-                    "Image card must expose pin, edit, copy and delete")
+        try require(Set(rowButtons.compactMap { $0.action.map(NSStringFromSelector) }) == ["pinItem:", "toggleHistoryPin:", "editImage:", "copyItem:", "removeItem:"],
+                    "Image card must expose desktop pin, history pin, edit, copy and delete")
         let allButtons = descendants(history.window!.contentView!).compactMap { $0 as? NSButton }
-        for (index, meaning) in ["复制这条记录", "删除这条记录", "贴出这条记录", "清空全部记录", "编辑图片"].enumerated() {
+        for (index, meaning) in ["复制这条记录", "删除这条记录", "贴出这条记录", "清空所有分类的记录，保留置顶记录", "标注"].enumerated() {
             guard let button = allButtons.first(where: { $0.toolTip == meaning }) else {
                 throw Failure(message: "Missing action for hover verification: \(meaning)")
             }
@@ -790,7 +904,7 @@ private struct Failure: Error { let message: String }
             throw Failure(message: "Missing history filter")
         }
         try verifyFilterHints(filter)
-        try verifyInfoBubble(info, explanation: "最多保留 100 条文字、20 张图片和 5 个视频。\n\n内容较大时，实际保留的数量可能会少一些。\n\n退出 Patch 后，记录会清空，视频原文件不会被删除。", snapshot: "info-hover-chinese")
+        try verifyInfoBubble(info, explanation: "最多保留 30 条文字、20 张图片和 5 个视频。内容较大时，保留数量可能减少。\n\n最多置顶 4 条，计入各类上限。清空和自动清理都会保留置顶记录。\n\n退出 Patch 会清空所有记录，保留原视频。", snapshot: "info-hover-chinese")
 
         displayDate = Calendar.current.date(byAdding: .day, value: 1, to: displayDate)!
         _ = history.perform(NSSelectorFromString("timeContextChanged"))
@@ -862,10 +976,13 @@ private struct Failure: Error { let message: String }
             try require(count.stringValue == "2 items" && count.fittingSize.width <= count.bounds.width,
                         "English count overflows the narrow toolbar")
             let buttons = descendants(content).compactMap { $0 as? NSButton }
+            let annotate = buttons.first { $0.action == NSSelectorFromString("editImage:") }
+            try require(annotate?.toolTip == "Annotate" && annotate?.accessibilityLabel()?.hasPrefix("Annotate image: ") == true,
+                        "English image annotation name is inconsistent")
             let clear = buttons.first { $0.identifier?.rawValue == "history.clear" }!
             try require(clear.title == "Clear" && clear.fittingSize.width <= clear.bounds.width, "English clear button is clipped")
             let info = buttons.first { $0.identifier?.rawValue == "history.info" }!
-            try verifyInfoBubble(info, explanation: "Keeps up to 100 text clips, 20 images and 5 videos.\n\nLarger items may reduce the number of clips kept.\n\nQuitting Patch clears these records. Your original video files stay where they are.", snapshot: "info-hover-english-\(choice.rawValue)")
+            try verifyInfoBubble(info, explanation: "Keeps up to 30 text clips, 20 images and 5 videos. Larger items may reduce these totals.\n\nPin up to 4 items across categories. Pinned items count toward the limits. Both Clear and automatic cleanup keep them.\n\nQuitting Patch clears all history, including pinned items. Original video files are kept.", snapshot: "info-hover-english-\(choice.rawValue)")
             try require(info.frame.maxX < clear.frame.minX && count.frame.maxX < info.frame.minX,
                         "Count, info and clear controls overlap in the narrow window")
             try require(!labels.contains { $0.stringValue.contains("quit") }, "The exit explanation should not remain visible as a header line")
@@ -891,6 +1008,130 @@ private struct Failure: Error { let message: String }
         let one = descendants(history.window!.contentView!).compactMap { $0 as? NSTextField }.first { $0.identifier?.rawValue == "history.count" }!
         try require(one.stringValue == "1 item", "English item count has incorrect singular")
         print("PASS: English history, singular/plural time and counts, unchanged user text and narrow-window layout")
+    }
+
+    @MainActor private static func pinnedHistory() throws {
+        let board = NSPasteboard.withUniqueName()
+        defer { board.releaseGlobally(); NSApp.appearance = nil; AppLocalization.language = .simplifiedChinese }
+        let store = RecentContentStore()
+        store.addText("项目周会\n周三 10:00，三楼会议室")
+        let text = store.items[0].id
+        store.addImage(DemoImage.make(), pixelScale: 2)
+        let photo = store.items[0].id
+        store.addText("整理今天的评审意见，更新设计稿。")
+        store.addText("请在周五前确认下周的会议时间。")
+        let original = store.items.map(\.id)
+        var desktopPins = 0
+        let history = RecentContentWindowController(store: store, pasteboard: board, onCopy: {}) { _ in desktopPins += 1 }
+        defer { history.close() }
+        store.onChange = { [weak history] in history?.reload() }
+        let window = history.window!, content = window.contentView!
+        window.setContentSize(CGSize(width: 600, height: 600))
+        history.showWindow(nil)
+        func views(_ view: NSView) -> [NSView] { [view] + view.subviews.flatMap(views) }
+        let clear = views(content).first { $0.identifier?.rawValue == "history.clear" } as! NSButton
+        let filter = views(content).compactMap { $0 as? NSSegmentedControl }.first!
+        func choose(_ index: Int) {
+            filter.selectedSegment = index
+            filter.sendAction(filter.action, to: filter.target)
+            content.layoutSubtreeIfNeeded()
+        }
+        func buttons() -> [NSButton] {
+            views(content).compactMap { $0 as? NSButton }.filter { $0.action == NSSelectorFromString("toggleHistoryPin:") }
+        }
+        func toggle(_ id: UUID) throws {
+            guard let button = buttons().first(where: { $0.identifier?.rawValue == id.uuidString }) else {
+                throw Failure(message: "Missing history pin action")
+            }
+            button.scrollToVisible(button.bounds)
+            content.layoutSubtreeIfNeeded()
+            try click(button, at: CGPoint(x: button.bounds.midX, y: button.bounds.midY))
+        }
+        func verifyPinStyle(_ button: NSButton, appearance: String) throws {
+            guard let card = button.superview else { throw Failure(message: "Detached history pin") }
+            let active = button.state == .on
+            let footer = CGRect(x: 0, y: button.frame.minY - 7, width: card.bounds.width, height: button.bounds.height + 14)
+            func sample() -> NSColor {
+                let bitmap = card.bitmapImageRepForCachingDisplay(in: footer)!
+                card.cacheDisplay(in: footer, to: bitmap)
+                let x = (button.frame.minX + 3) / footer.width
+                return bitmap.colorAt(x: Int(x * CGFloat(bitmap.pixelsWide)), y: bitmap.pixelsHigh / 2)!
+            }
+            func event(_ type: NSEvent.EventType) -> NSEvent {
+                NSEvent.enterExitEvent(with: type, location: button.convert(CGPoint(x: 14, y: 14), to: nil),
+                    modifierFlags: [], timestamp: 0, windowNumber: window.windowNumber, context: nil,
+                    eventNumber: 1, trackingNumber: 0, userData: nil)!
+            }
+            button.mouseExited(with: event(.mouseExited))
+            let bitmap = card.bitmapImageRepForCachingDisplay(in: footer)!
+            card.cacheDisplay(in: footer, to: bitmap)
+            let scale = CGFloat(bitmap.pixelsWide) / footer.width
+            let corner = bitmap.colorAt(x: Int(button.frame.minX * scale), y: Int(7 * scale))
+            let idle = sample()
+            try require((corner != idle) == active, "Pin selection must use a persistent rounded background only when on")
+            button.mouseEntered(with: event(.mouseEntered))
+            let hover = sample()
+            button.highlight(true)
+            let pressed = sample()
+            button.highlight(false)
+            button.mouseExited(with: event(.mouseExited))
+            try require(hover != idle && pressed != hover && sample() == idle,
+                        "History pin feedback did not return to its original state")
+            let name = active ? "pinned" : "unpinned"
+            try bitmap.representation(using: .png, properties: [:])!.write(to:
+                URL(fileURLWithPath: CommandLine.arguments[1]).appendingPathComponent("history-footer-\(name)-\(appearance).png"))
+        }
+        for choice in [AppAppearancePreference.light, .dark] {
+            AppLocalization.language = .simplifiedChinese
+            NSApp.appearance = choice.appearance
+            choose(0)
+            let inactive = buttons().first { $0.identifier?.rawValue == photo.uuidString }!
+            try require(inactive.toolTip == "置顶" && inactive.state == .off && inactive.image != nil
+                        && inactive.image?.tiffRepresentation == NSImage(systemSymbolName: "arrow.up.to.line", accessibilityDescription: nil)?.tiffRepresentation,
+                        "History pin must use the up arrow")
+            try verifyPinStyle(inactive, appearance: choice.rawValue)
+            try toggle(text); try toggle(photo)
+            try require(store.pinnedIDs == [photo, text] && store.items.map(\.id) == original && desktopPins == 0,
+                        "Pin to Top changed the original chronology or opened a desktop pin")
+            let displayed = buttons()
+            try require(displayed.count == 4 && displayed.prefix(2).map { $0.identifier?.rawValue } == [photo.uuidString, text.uuidString]
+                        && displayed[0].toolTip == "取消置顶" && displayed[0].accessibilityLabel()?.contains("取消置顶图片") == true,
+                        "Pinned cards duplicated, lost their label or did not follow pin order")
+            let active = displayed[0]
+            try require(active.state == .on && active.bounds.size == inactive.bounds.size
+                        && active.image?.tiffRepresentation == inactive.image?.tiffRepresentation,
+                        "Pinning changed the arrow glyph or button size")
+            try verifyPinStyle(active, appearance: choice.rawValue)
+            let rendered = content.superview ?? content
+            let bitmap = rendered.bitmapImageRepForCachingDisplay(in: rendered.bounds)!
+            rendered.cacheDisplay(in: rendered.bounds, to: bitmap)
+            try bitmap.representation(using: .png, properties: [:])!.write(to:
+                URL(fileURLWithPath: CommandLine.arguments[1]).appendingPathComponent("history-pinned-\(choice.rawValue).png"))
+            choose(1)
+            try require(buttons().count == 1 && !clear.isEnabled, "Image-only pinned section allowed clearing")
+            AppLocalization.language = .english
+            choose(2)
+            try require(buttons().count == 3 && buttons()[0].toolTip == "Unpin from Top"
+                        && clear.isEnabled && clear.toolTip == "Clear text and keep pinned items"
+                        && clear.accessibilityLabel() == clear.toolTip && clear.accessibilityHelp() == clear.toolTip,
+                        "English clear scope, pin label or accessibility description is missing")
+            try toggle(text); try toggle(text)
+            try require(store.pinnedIDs == [text, photo], "Repinning did not move the record to the front")
+            try toggle(text)
+            try require(buttons().last?.identifier?.rawValue == text.uuidString
+                        && !views(content).contains { $0.identifier?.rawValue == "history.group.pinned" },
+                        "Unpinning lost the original position or left an empty pinned section")
+            choose(1); try toggle(photo)
+        }
+        AppLocalization.language = .simplifiedChinese
+        choose(0); try toggle(text)
+        clear.performClick(nil)
+        try require(store.items.map(\.id) == [text] && !clear.isEnabled && desktopPins == 0,
+                    "Clear button dropped a pinned record or clicked through to the desktop")
+        let remove = views(content).compactMap { $0 as? NSButton }.first { $0.action == NSSelectorFromString("removeItem:") }!
+        try click(remove, at: CGPoint(x: remove.bounds.midX, y: remove.bounds.midY))
+        try require(store.pinnedIDs.isEmpty && store.items.isEmpty, "Explicit Delete failed on the last pin")
+        print("PASS: independent history pin button, ordered and filtered groups, repin, retained pins and clear hints")
     }
 
     @MainActor private static func filteringAndScrollers() throws {
@@ -928,6 +1169,7 @@ private struct Failure: Error { let message: String }
             AppLocalization.language = language; history.reload()
             let expected = language == .english ? ["All", "Image", "Text", "Video"] : ["全部", "图片", "文本", "视频"]
             try require((0..<4).map { filter.label(forSegment: $0)! } == expected, "Type filters are not localized")
+            try verifyFilterClicks(filter) { cards().count }
             for width: CGFloat in [460, 461, 600, 880, 881] {
                 history.window!.setContentSize(CGSize(width: width, height: 420))
                 for style in [NSScroller.Style.overlay, .legacy, .overlay] {
@@ -995,7 +1237,7 @@ private struct Failure: Error { let message: String }
                 }
             }
         }
-        try require(store.items.map(\.id) == initialIDs && store.memoryUsage == initialMemory && store.limit == 125,
+        try require(store.items.map(\.id) == initialIDs && store.memoryUsage == initialMemory && store.limit == 55,
                     "Filtering changed the original order, memory budget or retention")
         NotificationCenter.default.post(name: NSScroller.preferredScrollerStyleDidChangeNotification, object: nil)
         try require(content.needsLayout, "System scroller-style notification did not invalidate the layout")
@@ -1014,7 +1256,7 @@ private struct Failure: Error { let message: String }
                     "Midnight failed to regroup the active filter")
         let clear = descendants(content).compactMap { $0 as? NSButton }.first { $0.identifier?.rawValue == "history.clear" }!
         let textIDs = store.items.filter(RecentContentStore.Filter.text.includes).map(\.id)
-        try require(clear.title == "清空" && clear.isEnabled && clear.toolTip == "清空图片记录",
+        try require(clear.title == "清空" && clear.isEnabled && clear.toolTip == "清空图片记录，保留置顶记录",
                     "Clear button does not describe its current tab scope")
         clear.performClick(nil)
         try require(store.items.map(\.id) == textIDs && filter.selectedSegment == 1,
@@ -1028,12 +1270,12 @@ private struct Failure: Error { let message: String }
         store.addImage(fixture(), pixelScale: 2)
         let remainingImage = store.items.first { RecentContentStore.Filter.images.includes($0) }!.id
         choose(2)
-        try require(clear.isEnabled && clear.toolTip == "清空文本记录", "Text tab has the wrong clear scope")
+        try require(clear.isEnabled && clear.toolTip == "清空文本记录，保留置顶记录", "Text tab has the wrong clear scope")
         clear.performClick(nil)
         try require(store.items.map(\.id) == [remainingImage] && !clear.isEnabled,
                     "Clearing text removed its image or left the empty tab enabled")
         choose(0)
-        try require(clear.isEnabled && clear.toolTip == "清空全部记录", "All tab did not restore full clear scope")
+        try require(clear.isEnabled && clear.toolTip == "清空所有分类的记录，保留置顶记录", "All tab did not restore full clear scope")
         clear.performClick(nil)
         try require(store.items.isEmpty && store.memoryUsage == 0, "All tab failed to clear every category")
         print("PASS: local dated groups and type filters preserve history; symmetric margins and clear overlay/legacy tracks at 460/461/600/880/881 widths in both languages")

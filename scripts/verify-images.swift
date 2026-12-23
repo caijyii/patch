@@ -141,17 +141,25 @@ extension ImageToolsPinController {
     fileprivate func verificationHUDOCR() {
         (toolbar.rows.flatMap { $0 }.compactMap { $0 as? NSButton }.first { $0.title == "提取文字" })?.performClick(nil)
     }
-    fileprivate func verificationDrag(dx: CGFloat, dy: CGFloat, useHUD: Bool = false,
+    fileprivate func verificationDrag(dx: CGFloat, dy: CGFloat, useHUD: Bool = false, headerPoint: CGPoint? = nil,
                                       afterMouseDown: (() -> Void)? = nil, option: Bool = true) throws {
         guard let window, let source = useHUD ? hud : window else {
             throw ImageToolsVerificationFailure(description: "Pin drag has no event window")
         }
         let view: NSView?
-        if useHUD { view = toolbar.rows.first?.first }
+        var headerLocation: CGPoint?
+        if let headerPoint, let inlineEditor {
+            view = inlineEditor.hitTest(inlineEditor.convert(headerPoint, to: inlineEditor.superview))
+            headerLocation = inlineEditor.convert(headerPoint, to: nil)
+        } else if let inlineEditor {
+            view = inlineEditor.subviews.compactMap { $0 as? SelectionToolbar }.first?.rows
+                .flatMap { $0 }.first { $0 is ImageToolsDragHandle }
+        } else if useHUD { view = toolbar.rows.first?.first }
         else { view = imageView ?? textView }
         guard let view else { throw ImageToolsVerificationFailure(description: "Pin drag has no view") }
         let hitRect = view.visibleRect
-        let start = source.convertPoint(toScreen: view.convert(CGPoint(x: hitRect.midX, y: hitRect.midY), to: nil))
+        let start = source.convertPoint(toScreen: headerLocation
+            ?? view.convert(CGPoint(x: hitRect.midX, y: hitRect.midY), to: nil))
         let flags: NSEvent.ModifierFlags = textView != nil && !useHUD && option ? [.option] : []
         func event(_ type: NSEvent.EventType, at point: CGPoint) throws -> NSEvent {
             guard let result = NSEvent.mouseEvent(with: type, location: source.convertPoint(fromScreen: point),
@@ -229,6 +237,9 @@ extension ImageToolsPinController {
 
 extension ImageToolsCoordinator {
     fileprivate var verificationPins: [ImageToolsPinController] { Array(pins.values) }
+    fileprivate var verificationHistoryEditors: [HistoryAnnotationController] {
+        windows.values.compactMap { $0 as? HistoryAnnotationController }
+    }
 }
 
 extension ImageToolsOCRController {
@@ -279,6 +290,8 @@ private struct ImageToolsVerification {
                 try verifyTextLayout()
                 return
             }
+            try verifyAnnotationPlacement()
+            try verifyHistoryAnnotation()
             if CommandLine.arguments.contains("--annotation-styles") {
                 try verifyPinPaste()
                 try verifyTextStyleRoundTrip()
@@ -452,7 +465,13 @@ private struct ImageToolsVerification {
         @MainActor func pinOrder() -> [Int] {
             (NSWindow.windowNumbers(options: []) ?? []).map(\.intValue).filter(ids.contains)
         }
-        pin.mouseEntered(with: NSEvent.enterExitEvent(with: .mouseEntered, location: NSPoint(x: 4, y: 4),
+        // The upper pin's detached toolbar can cover the bottom strip. Use the exposed right edge.
+        let probe = NSPoint(x: pin.window!.frame.width - 8, y: pin.window!.frame.height / 2)
+        let screenProbe = pin.window!.convertPoint(toScreen: probe)
+        try require(!second.window!.frame.contains(screenProbe)
+                    && !(second.verificationHUD?.isVisible == true && second.verificationHUD!.frame.contains(screenProbe)),
+                    "Hover fixture must start on an exposed part of the bottom pin")
+        pin.mouseEntered(with: NSEvent.enterExitEvent(with: .mouseEntered, location: probe,
             modifierFlags: [], timestamp: 0, windowNumber: ids[1], context: nil, eventNumber: 1,
             trackingNumber: 0, userData: nil)!)
         try require(pinOrder() == Array(ids.reversed()), "Bottom pin did not come forward for hover")
@@ -875,6 +894,113 @@ private struct ImageToolsVerification {
         print("PASS: text pinch shrink/grow and full long-text half-screen presentation")
     }
 
+    @MainActor private static func verifyAnnotationPlacement() throws {
+        guard let area = NSScreen.main?.visibleFrame else { throw ImageToolsVerificationFailure(description: "Missing screen") }
+        let source = try solidImage(width: 260, height: 180)
+        let anchor = CGPoint(x: area.minX + 16, y: area.maxY - 32)
+        let pins = ImageToolsCoordinator()
+        defer { pins.closeAll() }
+        func centered(_ frame: CGRect) -> Bool {
+            area.contains(frame) && abs(frame.midX - area.midX) < 1 && abs(frame.midY - area.midY) < 1
+        }
+        pins.pinImage(source, recordsHistory: false, anchor: anchor)
+        let pin = pins.verificationPins.first!
+        let window = pin.window!
+        let original = window.frame
+        try require(!centered(original), "Normal pin should open near its anchor")
+        for cancel in [true, false] {
+            guard let editor = pin.verificationPrepareEditor() else {
+                throw ImageToolsVerificationFailure(description: "Missing pin editor")
+            }
+            let start = window.frame
+            try require(centered(start), "Expected annotation panel centered in \(area), got \(start)")
+            let resized = start.insetBy(dx: 24, dy: 14)
+            window.setFrame(resized, display: false)
+            editor.layoutSubtreeIfNeeded()
+            guard let toolbar = editor.subviews.compactMap({ $0 as? SelectionToolbar }).first else {
+                throw ImageToolsVerificationFailure(description: "Missing annotation header")
+            }
+            try require(toolbar.trailingActions.last?.toolTip == L("完成标注，复制并返回贴图"),
+                        "An existing pin should return to its own window")
+            let blank = CGPoint(x: toolbar.frame.maxX - 20, y: toolbar.frame.minY + 16)
+            try require(toolbar.hitTest(blank) is ImageToolsDragHandle, "Header whitespace does not route to the move handle")
+            try pin.verificationDrag(dx: 18, dy: -11, headerPoint: cancel ? blank : nil)
+            let moved = resized.offsetBy(dx: 18, dy: -11)
+            try require(window.frame == moved, "Dragging the header or handle did not move the annotation window")
+            editor.setZoom(0.75)
+            try require(window.frame == moved, "Zoom or layout recentered a manually positioned editor")
+            if cancel { editor.onCancel?() } else { editor.complete() }
+            try require(!pin.isAnnotating && window.frame == original, "Moving the editor displaced the pin on \(cancel ? "cancel" : "completion")")
+        }
+        print("PASS: existing pin editor opens centered, moves via header or handle, and restores pin placement on cancel and completion")
+    }
+
+    @MainActor private static func verifyHistoryAnnotation() throws {
+        guard let area = NSScreen.main?.visibleFrame else { throw ImageToolsVerificationFailure(description: "Missing screen") }
+        let source = try solidImage(width: 260, height: 180)
+        let anchor = CGPoint(x: area.minX + 16, y: area.maxY - 32)
+        let pins = ImageToolsCoordinator()
+        let board = NSPasteboard.withUniqueName()
+        defer { pins.closeAll(); board.releaseGlobally() }
+        var pinChanges = 0
+        pins.onPinStateChange = { pinChanges += 1 }
+        let copy: (CGImage) throws -> Void = { try ImageToolsUI.copyPNG($0, pixelScale: 2, to: board) }
+        for cancel in [true, false] {
+            pins.annotateHistoryImage(source, pixelScale: 2, anchor: anchor)
+            guard let controller = pins.verificationHistoryEditors.first, let window = controller.window,
+                  let toolbar = controller.editor.subviews.compactMap({ $0 as? SelectionToolbar }).first,
+                  let cancelButton = toolbar.trailingActions.first as? SelectionButton,
+                  let finishButton = toolbar.trailingActions.last as? SelectionButton,
+                  let copyButton = toolbar.rows.flatMap({ $0 }).compactMap({ $0 as? SelectionButton })
+                    .first(where: { $0.title == L("复制") }) else {
+                throw ImageToolsVerificationFailure(description: "Missing clipboard history annotation controls")
+            }
+            let editor = controller.editor
+            editor.copyToClipboard = copy
+            try require(window.isVisible && area.contains(window.frame) && abs(window.frame.midX - area.midX) < 1
+                        && abs(window.frame.midY - area.midY) < 1 && editor.bounds.size == window.frame.size,
+                        "History editor did not open centered on its source display")
+            try require(!pins.hasPins && !pins.canTogglePins && pinChanges == 0 && !(window is CapturePinWindow),
+                        "History editor created or registered a desktop pin before completion")
+            try require(cancelButton.toolTip == L("取消标注，关闭画板") && finishButton.toolTip == L("完成标注，复制并贴出"),
+                        "History hints do not describe closing or pinning the result")
+            editor.controls.choose(tool: .rectangle)
+            gesture(editor.canvas, points: [CGPoint(x: -40, y: -40), CGPoint(x: 80, y: 60)])
+            let result = try editor.canvas.renderedImage()
+            try require(result.width > source.width, "History annotation did not include the outside mark")
+            if cancel {
+                let changes = board.changeCount
+                cancelButton.performClick(nil)
+                try require(!window.isVisible && pins.verificationHistoryEditors.isEmpty && !pins.hasPins
+                            && pinChanges == 0 && board.changeCount == changes, "Cancel copied or left a history pin behind")
+                continue
+            }
+            copyButton.performClick(nil)
+            let expected = try ImageToolsUI.png(result, pixelScale: 2)
+            try require(board.data(forType: .png) == expected && window.isVisible && !pins.hasPins,
+                        "Copy should leave the editor open without pinning")
+            board.clearContents()
+            var errors = 0
+            editor.onError = { _ in errors += 1 }
+            editor.copyToClipboard = { _ in throw PatchError(message: "Synthetic clipboard failure") }
+            finishButton.performClick(nil)
+            try require(errors == 1 && window.isVisible && !pins.hasPins && pinChanges == 0,
+                        "A failed copy should leave the workspace open for retry without pinning")
+            editor.copyToClipboard = copy
+            finishButton.performClick(nil)
+            guard let pin = pins.verificationPins.first, let image = pin.verificationImage, let frame = pin.window?.frame else {
+                throw ImageToolsVerificationFailure(description: "Completion did not create the annotated pin")
+            }
+            try require(!window.isVisible && pins.verificationHistoryEditors.isEmpty && pinChanges == 1
+                        && pins.verificationPins.count == 1 && pin.window?.isVisible == true && !pin.isAnnotating
+                        && frame.midX < area.midX && frame.midY > area.midY,
+                        "Completion should close the editor and show one pin near the original card")
+            try require(board.data(forType: .png) == expected && (try ImageToolsUI.png(image, pixelScale: 2)) == expected,
+                        "Copied and pinned history results differ from the rendered annotation")
+        }
+        print("PASS: history annotation cancels without a pin, copies independently, and pins once after successful completion")
+    }
+
     @MainActor private static func verifyAnnotationResizing() throws {
         let source = try solidImage(width: 260, height: 180)
         let pin = ImageToolsPinController(image: source, preferences: PreferencesStore(storage: MemoryPreferencesStorage()))
@@ -920,6 +1046,9 @@ private struct ImageToolsVerification {
         for (name, appearance) in [("light", NSAppearance.Name.aqua), ("dark", NSAppearance.Name.darkAqua)] {
             editor.appearance = NSAppearance(named: appearance)
             editor.displayIfNeeded()
+            let background = editor.layer?.backgroundColor.flatMap { NSColor(cgColor: $0)?.usingColorSpace(.sRGB) }
+            try require((background?.brightnessComponent ?? 0) > 0.88, "Workspace is too dark in \(name) appearance")
+            try require(try ImageToolsUI.png(editor.canvas.renderedImage()) == export, "Workspace styling changed export pixels")
             try cachePreview(editor, output: URL(fileURLWithPath: CommandLine.arguments[1]).appendingPathComponent("annotation-workspace-\(name).png"))
         }
         editor.onCancel?()
@@ -1012,7 +1141,9 @@ private struct ImageToolsVerification {
         drawOutside()
         try require(canvas.annotations.first?.points.first == blank, "Pin annotation was clamped to the image")
         let expanded = try canvas.renderedImage()
-        try require(expanded.width > source.width && expanded.height > source.height, "Pin outside marks were cropped on export")
+        // The stroke extends 2 px past (-40, -40), with 12 px of white beyond it.
+        try require(expanded.width == source.width + 54 && expanded.height == source.height + 54,
+                    "Pin export must pad only the top and left edges beyond the stroke")
         try require(same(rgba(expanded, x: 0, y: 0), [1, 1, 1, 1]), "Expanded pin margins must be opaque white")
         editor.setZoom(0.6)
         let zoomed = try canvas.renderedImage()
@@ -1118,17 +1249,44 @@ private struct ImageToolsVerification {
               let toolbar = editor.subviews.compactMap({ $0 as? SelectionToolbar }).first else {
             throw ImageToolsVerificationFailure(description: "Missing pin annotation toolbar")
         }
-        let actions = toolbar.rows.first?.compactMap { $0 as? SelectionButton } ?? []
+        guard let main = toolbar.rows.first, let handle = main.first as? ImageToolsDragHandle,
+              let divider = main.dropFirst().first as? ToolbarSeparator else {
+            throw ImageToolsVerificationFailure(description: "The annotation toolbar must start with a separate move handle")
+        }
+        let actions = main.compactMap { $0 as? SelectionButton }
+        guard let brush = editor.controls.toolButtons[.pen], let brushImage = brush.image?.tiffRepresentation else {
+            throw ImageToolsVerificationFailure(description: "Missing freehand brush icon")
+        }
+        try require(brush.title == L("画笔") && brushImage != imageEntry.image?.tiffRepresentation,
+                    "Freehand drawing must be visually distinct from entering annotation")
+        try cachePreview(toolbar, output: URL(fileURLWithPath: CommandLine.arguments[1]).appendingPathComponent("annotation-toolbar.png"))
         try require(Array(actions.suffix(2)).map(\.title) == ["取消", "完成"] && actions.last?.isPrimaryAction == true,
                     "Image pin annotation completion must follow cancel at the right end")
         try require(actions.allSatisfy { abs($0.frame.midY - (actions.first?.frame.midY ?? 0)) < 0.5 },
                     "Default pin annotation width must fit the main actions without wrapping")
-        for width in [CGFloat(320), 740, 1100] {
+        let expected = ["撤销", "缩小", "放大", "适合宽度", "100%", "复制", "保存 PNG", "取消", "完成"]
+        try require(actions.suffix(expected.count).map(\.title) == expected,
+                    "Pin annotation must place zoom and export after the tools and undo")
+        let zoom = main.filter { $0 is NSTextField || ["缩小", "放大"].contains(($0 as? NSButton)?.title ?? "") }
+        let presets = actions.filter { ["适合宽度", "100%"].contains($0.title) }
+        let output = actions.filter { ["复制", "保存 PNG"].contains($0.title) }
+        for width in [CGFloat(320), 360, 520, 740, 1100] {
             editor.frame.size.width = width
             editor.needsLayout = true; editor.layoutSubtreeIfNeeded()
             guard let cancel = actions.dropLast().last, let finish = actions.last else {
                 throw ImageToolsVerificationFailure(description: "Missing completion pair")
             }
+            try require(toolbar.frame.minX == 0 && toolbar.frame.width == width && toolbar.frame.maxY == editor.bounds.maxY,
+                        "Header did not fill the window at width \(width)")
+            let grip = toolbar.convert(CGPoint(x: handle.frame.midX, y: handle.frame.midY), to: editor)
+            try require(handle.frame.midY == finish.frame.midY && handle.frame.minX == 8
+                        && !divider.isHidden && handle.frame.maxX <= divider.frame.minX
+                        && toolbar.hitTest(grip) === handle, "Move handle left the top-left corner at width \(width)")
+            try require(zoom.count == 3 && Set(zoom.map { $0.frame.midY }).count == 1
+                        && Set(presets.map { $0.frame.midY }).count == 1 && Set(output.map { $0.frame.midY }).count == 1,
+                        "Zoom stepper, presets or export buttons split across lines at width \(width)")
+            try require(toolbar.hitTest(CGPoint(x: finish.frame.midX, y: toolbar.frame.minY + finish.frame.midY)) === finish,
+                        "Dragging the header intercepted the completion button")
             try require(abs(cancel.frame.midY - finish.frame.midY) < 0.5
                         && abs(finish.frame.maxX - toolbar.frame.width + 8) < 0.5
                         && abs(finish.frame.maxY - (actions.first?.frame.maxY ?? 0)) < 0.5,
@@ -2299,7 +2457,7 @@ private struct ImageToolsVerification {
             ?? CGRect(x: 0, y: 0, width: 1400, height: 900)
         try require(!textPin.verificationSelected && window.frame.height <= visible.height / 2 + 1
                     && window.frame.width <= visible.width / 2 + 1,
-                    "Long-text fixture exceeds the initial half-display bounds")
+                    "Long-text fixture exceeds the initial half-display bounds: frame=\(window.frame), visible=\(visible), selected=\(textPin.verificationSelected)")
         window.setFrameOrigin(CGPoint(x: visible.midX - window.frame.width / 2, y: visible.minY + 20))
         let original = window.frame
         var selectedFrame: CGRect?
@@ -2317,11 +2475,43 @@ private struct ImageToolsVerification {
         context.setFillColor(NSColor.systemBlue.cgColor); context.fill(CGRect(x: 0, y: 0, width: 80, height: 60))
         context.setFillColor(NSColor.systemYellow.cgColor); context.fill(CGRect(x: 4, y: 6, width: 8, height: 10))
         let source = context.makeImage()!
-        for tool in ImageToolsTool.allCases {
+        func makeCanvas() -> ImageToolsCanvas {
             let canvas = ImageToolsCanvas(image: source)
             canvas.allowsOutsideAnnotations = true
             canvas.frame = CGRect(x: 0, y: 0, width: 400, height: 300)
             canvas.bounds = CGRect(x: -160, y: -120, width: 400, height: 300)
+            return canvas
+        }
+        let marks = makeCanvas()
+        marks.annotationFontSize = 16
+        marks.verificationWriteText("文字", at: CGPoint(x: -60, y: 20))
+        let left = try marks.renderedImage()
+        try require(left.width == source.width + 72 && left.height == source.height,
+                    "Text at x = -60 must add 60 + 12 px on the left only, got \(left.width) × \(left.height)")
+        try require(same(rgba(left, x: 11, y: 30), [1, 1, 1, 1])
+                    && same(rgba(left, x: 72, y: 30), rgba(source, x: 0, y: 30)),
+                    "Left padding moved the text relative to the original image")
+        try ImageToolsUI.png(left).write(to: outputDirectory.appendingPathComponent("left-text-export.png"))
+        try marks.verificationAdd(ImageToolsAnnotation(tool: .pen,
+            points: [CGPoint(x: 75, y: 35), CGPoint(x: 90.5, y: 65)], color: .red, width: 4))
+        try require(marks.verificationExportBounds == CGRect(x: -72, y: 0, width: 177, height: 79),
+                    "Right and bottom padding must account for the pen radius and round outwards")
+        marks.verificationSelectAnnotation(1)
+        marks.deleteSelectedAnnotation()
+        try require(marks.verificationExportBounds == CGRect(x: -72, y: 0, width: 152, height: 60),
+                    "Deleting the pen must remove only its margins")
+        let inside = makeCanvas()
+        try inside.verificationAdd(ImageToolsAnnotation(tool: .rectangle,
+            points: [CGPoint(x: 2, y: 2), CGPoint(x: 78, y: 58)], color: .red, width: 4))
+        let flush = try inside.renderedImage()
+        try require(flush.width == source.width && flush.height == source.height,
+                    "A stroke touching the image boundaries must not enlarge the export")
+        try inside.verificationAdd(ImageToolsAnnotation(tool: .arrow,
+            points: [CGPoint(x: 0, y: 30), CGPoint(x: 80, y: 30)], color: .red, width: 8))
+        try require(inside.verificationExportBounds == CGRect(x: 0, y: 0, width: 80, height: 60),
+                    "An arrow with its flat tail and tip on the image edges must not add margins")
+        for tool in ImageToolsTool.allCases {
+            let canvas = makeCanvas()
             let annotation = ImageToolsAnnotation(tool: tool,
                 points: tool == .text || tool == .number || tool == .sticker ? [CGPoint(x: -65, y: -65)]
                     : [CGPoint(x: -65, y: -65), CGPoint(x: -25, y: -25)],
@@ -2336,9 +2526,16 @@ private struct ImageToolsVerification {
                 try require(same(rgba(source, x: x, y: y), rgba(exported, x: x - Int(region.minX), y: y - Int(region.minY))),
                             "\(tool) expansion moved or changed original pixels")
             }
-            try require(same(rgba(exported, x: 0, y: 0), [1, 1, 1, 1]), "\(tool) expansion is not opaque white")
+            let bitmap = NSBitmapImageRep(cgImage: exported)
+            for y in 0..<exported.height {
+                for x in 0..<(y < 12 ? exported.width : 12) {
+                    guard let c = bitmap.colorAt(x: x, y: y)?.usingColorSpace(.deviceRGB),
+                          min(c.redComponent, c.greenComponent, c.blueComponent, c.alphaComponent) > 0.99 else {
+                        throw ImageToolsVerificationFailure(description: "\(tool) missing white padding at (\(x), \(y))")
+                    }
+                }
+            }
             if tool != .mosaic {
-                let bitmap = NSBitmapImageRep(cgImage: exported)
                 var marked = false
                 for y in 1..<Int(-region.minY) {
                     for x in 1..<Int(-region.minX) {
@@ -2357,7 +2554,7 @@ private struct ImageToolsVerification {
             try require(restored.width == source.width && restored.height == source.height,
                         "\(tool) undo retained empty export margins")
         }
-        print("PASS: all eight tools annotate outside the image; white expansion, original pixel positions, negative crops and undo preserve document coordinates")
+        print("PASS: all eight tools export with 12 px of white on overflowing edges only, preserving original pixels, crops, deletion and undo")
     }
 
     @MainActor private static func verifyRendering(outputDirectory: URL) throws {

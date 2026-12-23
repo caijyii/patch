@@ -5,7 +5,10 @@ extension SelectionButton {
     fileprivate var verificationGlyph: NSView { glyph }
     fileprivate var verificationCaption: NSView { caption }
     fileprivate func verificationHover() {
-        isPointerInside = true; hoverIsReady = true; updateInteraction()
+        let event = NSEvent.enterExitEvent(with: .mouseEntered, location: .zero, modifierFlags: [], timestamp: 0,
+            windowNumber: window?.windowNumber ?? 0, context: nil, eventNumber: 0, trackingNumber: 0, userData: nil)!
+        mouseEntered(with: event)
+        hoverIsReady = true; updateInteraction()
     }
 }
 
@@ -69,6 +72,19 @@ private struct ToolbarFailure: Error, CustomStringConvertible { let description:
             parameters.layoutSubtreeIfNeeded()
             try require(parameters.plus.frame.width == (scale == 1 ? 40 : 28), "Parameter step button did not adopt display metrics")
             try require(parameters.plus.frame.minX >= parameters.slider.frame.maxX, "Comfortable parameter controls overlap")
+            let handle = NSView()
+            let header = SelectionToolbar(windowDragHandle: handle)
+            header.configure(forBackingScaleFactor: scale)
+            header.rows = [[handle, cancel, finish], [parameters]]
+            header.trailingActions = [cancel, finish]
+            header.frame.size = header.arrange(maxWidth: 1100)
+            header.layoutSubtreeIfNeeded()
+            try require(header.bounds.width == 1100 && finish.frame.maxX == 1092,
+                        "Full-width header lost right-aligned completion controls")
+            try require(header.hitTest(CGPoint(x: 700, y: finish.frame.midY)) === handle,
+                        "Header background did not route to the drag handle")
+            let sliderCenter = parameters.slider.convert(CGPoint(x: parameters.slider.bounds.midX, y: parameters.slider.bounds.midY), to: header)
+            try require(header.hitTest(sliderCenter) === parameters.slider, "Header drag intercepted the size slider")
         }
         print("PASS: compact 2x baseline and comfortable 1x controls wrap without shrinking completion targets")
     }

@@ -40,14 +40,25 @@ final class ImageToolsCoordinator {
         NSApp.activate(ignoringOtherApps: true)
     }
 
+    func annotateHistoryImage(_ image: CGImage, pixelScale: CGFloat?, anchor: NSPoint) {
+        let id = UUID()
+        let controller = HistoryAnnotationController(image: image, pixelScale: pixelScale, anchor: anchor)
+        controller.onPin = { [weak self] result in
+            // Copying already records the result. Keep the source card and the original pin anchor.
+            self?.pinImage(result, pixelScale: pixelScale, recordsHistory: false, anchor: anchor)
+        }
+        controller.onClose = { [weak self] in self?.windows.removeValue(forKey: id) }
+        windows[id] = controller
+        controller.showWindow(nil)
+    }
+
     func pinImage(_ image: CGImage, pixelScale: CGFloat? = nil, recordsHistory: Bool = true,
-                  anchor: NSPoint? = nil, batchIndex: Int = 0, editing: Bool = false) {
+                  anchor: NSPoint? = nil, batchIndex: Int = 0) {
         let point = anchor ?? NSEvent.mouseLocation
         if recordsHistory { ImageToolsUI.onCompletedImage?(image, pixelScale) }
         let controller = ImageToolsPinController(image: image, pixelScale: pixelScale, anchor: point, batchIndex: batchIndex)
         controller.onOCR = { [weak self] image in self?.recognize(image) }
         addPin(controller)
-        if editing { controller.annotateImage() }
     }
 
     func showSubjectSelection(_ image: CGImage, pixelScale: CGFloat? = nil) {
@@ -242,13 +253,22 @@ final class ImageToolsCanvas: NSView, NSTextFieldDelegate {
 
     private func exportBounds(for items: [ImageToolsAnnotation]) -> CGRect {
         let image = CGRect(x: 0, y: 0, width: source.width, height: source.height)
-        guard allowsOutsideAnnotations else { return image }
-        return items.reduce(image) { $0.union(annotationFrame($1).insetBy(dx: -1, dy: -1)) }.integral
+        guard allowsOutsideAnnotations, !items.isEmpty else { return image }
+        // Compare before padding so a mark touching an edge doesn't create a border.
+        let content = items.reduce(image) { $0.union(exportFrame($1)) }.integral
+        let padding: CGFloat = 12
+        let left = content.minX < image.minX ? padding : 0
+        let top = content.minY < image.minY ? padding : 0
+        let right = content.maxX > image.maxX ? padding : 0
+        let bottom = content.maxY > image.maxY ? padding : 0
+        return CGRect(x: content.minX - left, y: content.minY - top,
+                      width: content.width + left + right, height: content.height + top + bottom)
     }
 
     func workspaceBounds(viewport: CGSize, magnification: CGFloat) -> CGRect {
         let image = sourceRect
-        let content = exportBounds(for: annotations)
+        // The editing workspace has its own screen-space gutter, independent of export padding.
+        let content = annotations.reduce(image) { $0.union(annotationFrame($1).insetBy(dx: -1, dy: -1)) }.integral
         let scale = max(0.0001, magnification)
         let padding = 48 / scale
         let halfWidth = max(viewport.width / scale / 2, max(image.midX - content.minX, content.maxX - image.midX) + padding)
@@ -322,7 +342,20 @@ final class ImageToolsCanvas: NSView, NSTextFieldDelegate {
     }
 
     private func drawContents(includeDraft: Bool) {
-        if allowsOutsideAnnotations { ToolbarPalette.workspace.setFill(); bounds.fill() }
+        if allowsOutsideAnnotations {
+            ToolbarPalette.workspace.setFill()
+            bounds.fill()
+            // Shadow the sheet only in the editor, before drawing the image and any outside marks.
+            NSGraphicsContext.saveGraphicsState()
+            let shadow = NSShadow()
+            shadow.shadowColor = NSColor.black.withAlphaComponent(0.12)
+            shadow.shadowBlurRadius = 5
+            shadow.shadowOffset = CGSize(width: 0, height: -1)
+            shadow.set()
+            NSColor.white.setFill()
+            NSBezierPath(rect: sourceRect).fill()
+            NSGraphicsContext.restoreGraphicsState()
+        }
         NSImage(cgImage: source, size: sourceRect.size).draw(
             in: sourceRect, from: .zero, operation: .copy, fraction: 1, respectFlipped: true, hints: nil)
         for (index, annotation) in annotations.enumerated() where index != editingTextIndex {
@@ -338,35 +371,47 @@ final class ImageToolsCanvas: NSView, NSTextFieldDelegate {
         }
     }
 
+    private func arrowPaths(_ annotation: ImageToolsAnnotation) -> (shaft: NSBezierPath, head: NSBezierPath)? {
+        guard let first = annotation.points.first, let last = annotation.points.last else { return nil }
+        let distance = hypot(last.x - first.x, last.y - first.y)
+        guard distance >= 0.5 else { return nil }
+        let angle = atan2(last.y - first.y, last.x - first.x)
+        let length = min(distance, max(16, annotation.width * 3.5))
+        // The shaft ends inside the triangle, so a line cap cannot extend past its tip.
+        let shaft = NSBezierPath()
+        if distance > length {
+            let inset = length * cos(CGFloat.pi / 6)
+            shaft.lineWidth = annotation.width
+            shaft.lineCapStyle = .butt
+            shaft.move(to: first)
+            shaft.line(to: CGPoint(x: last.x - inset * cos(angle), y: last.y - inset * sin(angle)))
+        }
+        let head = NSBezierPath()
+        head.move(to: last)
+        head.line(to: CGPoint(x: last.x - length * cos(angle - .pi / 6), y: last.y - length * sin(angle - .pi / 6)))
+        head.line(to: CGPoint(x: last.x - length * cos(angle + .pi / 6), y: last.y - length * sin(angle + .pi / 6)))
+        head.close()
+        return (shaft, head)
+    }
+
+    private func exportFrame(_ annotation: ImageToolsAnnotation) -> CGRect {
+        guard annotation.tool == .arrow else { return annotationFrame(annotation) }
+        // The selection frame adds half a stroke around the tip, but only the shaft is stroked.
+        guard let (shaft, head) = arrowPaths(annotation) else { return .null }
+        guard !shaft.isEmpty else { return head.bounds }
+        let stroke = shaft.cgPath.copy(strokingWithWidth: shaft.lineWidth, lineCap: .butt, lineJoin: .round, miterLimit: 2)
+        return head.bounds.union(stroke.boundingBoxOfPath)
+    }
+
     private func drawAnnotation(_ annotation: ImageToolsAnnotation) {
-        guard let first = annotation.points.first, let last = annotation.points.last else { return }
+        guard let first = annotation.points.first else { return }
         annotation.color.setStroke()
         annotation.color.setFill()
-        let path = NSBezierPath()
-        path.lineWidth = annotation.width
-        path.lineCapStyle = .round
-        path.lineJoinStyle = .round
         switch annotation.tool {
         case .arrow:
-            let distance = hypot(last.x - first.x, last.y - first.y)
-            guard distance >= 0.5 else { return }
-            let angle = atan2(last.y - first.y, last.x - first.x)
-            let length = min(distance, max(16, annotation.width * 3.5))
-            // The shaft ends inside the triangle, so a line cap cannot extend past its tip.
-            if distance > length {
-                let inset = length * cos(CGFloat.pi / 6)
-                path.lineCapStyle = .butt
-                path.move(to: first)
-                path.line(to: CGPoint(x: last.x - inset * cos(angle), y: last.y - inset * sin(angle)))
-                path.stroke()
-            }
-            let head = NSBezierPath()
-            head.move(to: last)
-            head.line(to: CGPoint(x: last.x - length * cos(angle - .pi / 6),
-                                 y: last.y - length * sin(angle - .pi / 6)))
-            head.line(to: CGPoint(x: last.x - length * cos(angle + .pi / 6),
-                                 y: last.y - length * sin(angle + .pi / 6)))
-            head.close(); head.fill()
+            guard let (shaft, head) = arrowPaths(annotation) else { return }
+            if !shaft.isEmpty { shaft.stroke() }
+            head.fill()
         case .rectangle:
             let shape = NSBezierPath(rect: annotation.rect)
             shape.lineWidth = annotation.width; shape.stroke()
@@ -374,6 +419,10 @@ final class ImageToolsCanvas: NSView, NSTextFieldDelegate {
             let shape = NSBezierPath(ovalIn: annotation.rect)
             shape.lineWidth = annotation.width; shape.stroke()
         case .pen:
+            let path = NSBezierPath()
+            path.lineWidth = annotation.width
+            path.lineCapStyle = .round
+            path.lineJoinStyle = .round
             path.move(to: first)
             for point in annotation.points.dropFirst() { path.line(to: point) }
             if annotation.points.count == 1 {
@@ -624,6 +673,7 @@ final class ImageToolsCanvas: NSView, NSTextFieldDelegate {
             throw PatchError(message: L("马赛克尚未完成，无法导出图片。"))
         }
         let imageBounds = CGRect(x: 0, y: 0, width: source.width, height: source.height)
+        let fullRegion = exportBounds(for: items)
         let region: CGRect
         if let pixelRect {
             guard pixelRect.origin.x.isFinite, pixelRect.origin.y.isFinite,
@@ -635,11 +685,11 @@ final class ImageToolsCanvas: NSView, NSTextFieldDelegate {
             guard !region.isNull, !region.isEmpty else {
                 throw PatchError(message: L("无法读取选区，请重新选取。"))
             }
-        } else { region = exportBounds(for: items) }
+        } else { region = fullRegion }
         // CoreGraphics can round stroke coverage differently when the bitmap's
         // clipping bounds change. Keep the original bounds for annotations so
         // edge antialiasing remains pixel-identical to the full-image export.
-        let renderRegion = items.isEmpty ? region : exportBounds(for: items).union(region)
+        let renderRegion = items.isEmpty ? region : fullRegion.union(region)
         guard let context = CGContext(data: nil, width: Int(renderRegion.width), height: Int(renderRegion.height),
                 bitsPerComponent: 8, bytesPerRow: 0, space: CGColorSpaceCreateDeviceRGB(),
                 bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue) else {
@@ -1356,20 +1406,24 @@ private final class AnnotationZoomLabel: NSTextField {
     }
 }
 
-/// A document-sized canvas hosted by the existing pin or capture panel.
+/// A document-sized canvas hosted by a pin, history editor or capture panel.
 /// Scrolling/magnification affect the viewport, never the exported pixel dimensions.
 @MainActor
 final class InlineAnnotationView: NSView {
     let canvas: ImageToolsCanvas
     let scroll: NSScrollView = AnnotationScrollView()
-    private let toolbar = SelectionToolbar()
+    private let toolbar: SelectionToolbar
     private let presentationBorder = AnnotationResizeBorder()
     private(set) var controls: AnnotationControls!
     private let zoomLabel = AnnotationZoomLabel(labelWithString: "100%")
+    private let leadingItems: [NSView]
+    private var zoomControls: [NSView] = []
+    private let presetSeparator = ToolbarSeparator.beforeGroup()
     private var actions: [NSView] = []
     private var arranging = false
     private var completing = false
     private let pixelScale: CGFloat?
+    var copyToClipboard: (CGImage) throws -> Void
     var onComplete: ((CGImage) throws -> Void)?
     var onCancel: (() -> Void)?
     var onError: (Error) -> Void = { showError($0) }
@@ -1379,8 +1433,12 @@ final class InlineAnnotationView: NSView {
          cancellationHint: String = L("退出标注，保留原图"),
          additionalActions: [(String, String, (CGImage) throws -> Void)] = []) {
         self.pixelScale = pixelScale
+        copyToClipboard = { try ImageToolsUI.copyPNG($0, pixelScale: pixelScale) }
         canvas = ImageToolsCanvas(image: image)
         canvas.allowsOutsideAnnotations = allowsOutsideAnnotations
+        let handle = moveHandle ?? ImageToolsDragHandle()
+        leadingItems = [handle, ToolbarSeparator()]
+        toolbar = SelectionToolbar(windowDragHandle: handle)
         super.init(frame: .zero)
         wantsLayer = true; layer?.backgroundColor = ToolbarPalette.workspace.cgColor
         scroll.hasVerticalScroller = true; scroll.hasHorizontalScroller = true
@@ -1403,13 +1461,16 @@ final class InlineAnnotationView: NSView {
             button.imagePosition = .imageOnly
             return button
         }
-        if let moveHandle { actions.append(moveHandle) }
+        handle.patchHoverHint = L("拖动移动标注窗口")
+        handle.setAccessibilityLabel(L("移动标注窗口"))
         zoomLabel.font = .monospacedDigitSystemFont(ofSize: 11, weight: .medium)
         zoomLabel.alignment = .center
-        actions += [icon(L("缩小"), "minus.magnifyingglass") { [weak self] in self?.zoom(by: 1 / 1.25) },
-                    zoomLabel, icon(L("放大"), "plus.magnifyingglass") { [weak self] in self?.zoom(by: 1.25) },
-                    SelectionButton(L("适合宽度")) { [weak self] in self?.fitWidth() },
-                    SelectionButton("100%") { [weak self] in self?.setZoom(1) }]
+        zoomControls = [ToolbarSeparator.beforeGroup(),
+                        icon(L("缩小"), "minus.magnifyingglass") { [weak self] in self?.zoom(by: 1 / 1.25) },
+                        zoomLabel, icon(L("放大"), "plus.magnifyingglass") { [weak self] in self?.zoom(by: 1.25) }]
+        actions = [SelectionButton(L("适合宽度")) { [weak self] in self?.fitWidth() },
+                   SelectionButton("100%") { [weak self] in self?.setZoom(1) },
+                   ToolbarSeparator.beforeGroup()]
         for (title, symbol, action) in additionalActions {
             actions.append(icon(title, symbol) { [weak self] in
                 guard let self else { return }
@@ -1439,6 +1500,7 @@ final class InlineAnnotationView: NSView {
             layer?.backgroundColor = ToolbarPalette.workspace.cgColor
             scroll.backgroundColor = ToolbarPalette.workspace
         }
+        canvas.needsDisplay = true
         needsDisplay = true
     }
     private func refresh() { needsLayout = true; layoutSubtreeIfNeeded() }
@@ -1446,19 +1508,30 @@ final class InlineAnnotationView: NSView {
         let backingScale = backingScaleFactor ?? window?.backingScaleFactor ?? 2
         toolbar.configure(forBackingScaleFactor: backingScale)
         controls.configureToolbar(forBackingScaleFactor: backingScale)
-        toolbar.prepareItems(actions)
+        toolbar.prepareItems(zoomControls + actions)
         zoomLabel.font = .monospacedDigitSystemFont(ofSize: toolbar.metrics.parameterSize, weight: .medium)
+    }
+    private func toolbarRows(maxWidth: CGFloat) -> [[NSView]] {
+        var rows = controls.rows(maxWidth: maxWidth)
+        // If zoom and export cannot share a line, let the two presets wrap
+        // separately so the zoom stepper can still fit beside the last tools.
+        let secondary = Array(zoomControls.dropFirst()) + actions.dropLast(toolbar.trailingActions.count)
+        let splitPresets = SelectionToolbar.singleLineWidth(secondary) > maxWidth
+        rows[0] = leadingItems + rows[0] + zoomControls
+        if splitPresets { rows[0].append(presetSeparator) }
+        rows[0] += actions
+        return rows
     }
     override func layout() {
         super.layout()
         guard !arranging, controls != nil else { return }
         arranging = true; defer { arranging = false }
         configureToolbarMetrics()
-        let usableWidth = max(40, bounds.width - 16)
-        toolbar.rows = controls.rows(appendingActions: actions, maxWidth: usableWidth)
+        let usableWidth = max(40, bounds.width)
+        toolbar.rows = toolbarRows(maxWidth: usableWidth)
         let size = toolbar.arrange(maxWidth: usableWidth)
-        toolbar.frame = CGRect(x: 8, y: max(0, bounds.height - size.height - 8), width: size.width, height: size.height)
-        scroll.frame = CGRect(x: 6, y: 6, width: max(1, bounds.width - 12), height: max(1, toolbar.frame.minY - 14))
+        toolbar.frame = CGRect(x: 0, y: bounds.height - size.height, width: size.width, height: size.height)
+        scroll.frame = CGRect(x: 6, y: 6, width: max(1, bounds.width - 12), height: max(1, toolbar.frame.minY - 6))
         updateWorkspace()
     }
     private func scrollTo(_ point: CGPoint) {
@@ -1487,11 +1560,18 @@ final class InlineAnnotationView: NSView {
     }
     func preferredWindowSize(maximum: CGSize, backingScaleFactor: CGFloat? = nil) -> CGSize {
         configureToolbarMetrics(backingScaleFactor: backingScaleFactor)
-        let usableWidth = max(40, maximum.width - 16)
-        toolbar.rows = controls.rows(appendingActions: actions, maxWidth: usableWidth)
-        let toolbarSize = toolbar.arrange(maxWidth: usableWidth)
-        return CGSize(width: min(maximum.width, toolbarSize.width + 16),
+        // Measure the tools before stretching the header to the actual window width.
+        toolbar.rows = toolbarRows(maxWidth: maximum.width)
+        let naturalWidth = toolbar.rows.map { SelectionToolbar.singleLineWidth($0) }.max() ?? 0
+        let toolbarSize = toolbar.arrange(maxWidth: min(maximum.width, naturalWidth + 16))
+        return CGSize(width: min(maximum.width, toolbarSize.width),
                       height: min(maximum.height, max(320, toolbarSize.height + 32 + min(600, CGFloat(canvas.source.height)))))
+    }
+    func initialWindowFrame(in available: CGRect, backingScaleFactor: CGFloat, preferredHeight: CGFloat? = nil) -> CGRect {
+        var size = preferredWindowSize(maximum: available.size, backingScaleFactor: backingScaleFactor)
+        if let preferredHeight { size.height = min(available.height, preferredHeight) }
+        return CGRect(x: (available.midX - size.width / 2).rounded(),
+                      y: (available.midY - size.height / 2).rounded(), width: size.width, height: size.height)
     }
     func fitWidth() {
         refresh()
@@ -1517,7 +1597,7 @@ final class InlineAnnotationView: NSView {
         catch { completing = false; onError(error) }
     }
     private func copyImage() {
-        do { try ImageToolsUI.copyPNG(canvas.renderedImage(), pixelScale: pixelScale) } catch { onError(error) }
+        do { try copyToClipboard(canvas.renderedImage()) } catch { onError(error) }
     }
     private func saveImage() {
         do {
@@ -1552,6 +1632,68 @@ final class InlineAnnotationView: NSView {
     }
     override func performKeyEquivalent(with event: NSEvent) -> Bool {
         handleKeyEquivalent(event) || super.performKeyEquivalent(with: event)
+    }
+}
+
+/// A history card has no desktop pin until the user finishes the annotation.
+@MainActor
+private final class HistoryAnnotationController: NSWindowController, NSWindowDelegate {
+    private final class Panel: NSPanel {
+        override var canBecomeKey: Bool { true }
+        override var canBecomeMain: Bool { false }
+    }
+
+    let editor: InlineAnnotationView
+    var onPin: ((CGImage) -> Void)?
+    var onClose: (() -> Void)?
+
+    init(image: CGImage, pixelScale: CGFloat?, anchor: CGPoint) {
+        editor = InlineAnnotationView(image: image, pixelScale: pixelScale,
+            completionHint: L("完成标注，复制并贴出"), allowsOutsideAnnotations: true,
+            cancellationHint: L("取消标注，关闭画板"))
+        let screens = NSScreen.screens
+        let screen = ImageToolsPinPlacement.screenIndex(for: anchor, frames: screens.map(\.frame))
+            .map { screens[$0] } ?? NSScreen.main
+        let visible = screen?.visibleFrame ?? CGRect(x: 0, y: 0, width: 1440, height: 900)
+        let size = ImageToolsPinImageGeometry.naturalSize(
+            pixels: CGSize(width: image.width, height: image.height), sourceScale: pixelScale)
+        let scale = ImageToolsPinImageGeometry.fitScale(size: size,
+            available: ImageToolsPinImageGeometry.initialAvailableSize(visible: visible.size))
+        let frame = editor.initialWindowFrame(in: visible.insetBy(dx: 20, dy: 20),
+            backingScaleFactor: screen?.backingScaleFactor ?? 1, preferredHeight: max(480, size.height * scale))
+        let panel = Panel(contentRect: frame, styleMask: [.borderless, .nonactivatingPanel],
+                          backing: .buffered, defer: false)
+        panel.title = L("Patch · 截图标注")
+        panel.isReleasedWhenClosed = false
+        panel.level = .floating
+        panel.hidesOnDeactivate = false
+        panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .canJoinAllApplications]
+        panel.hasShadow = true
+        panel.contentView = editor
+        super.init(window: panel)
+        panel.delegate = self
+        editor.onCancel = { [weak self] in self?.close() }
+        editor.onComplete = { [weak self] result in
+            guard let self else { return }
+            try self.editor.copyToClipboard(result)
+            self.close()
+            self.onPin?(result)
+        }
+    }
+    required init?(coder: NSCoder) { fatalError("init(coder:) is not supported") }
+
+    override func showWindow(_ sender: Any?) {
+        guard let window else { return }
+        WindowActivationCoordinator.shared.register(window)
+        editor.fitImage()
+        window.makeKeyAndOrderFront(nil)
+        window.makeFirstResponder(editor.canvas)
+    }
+
+    func windowWillClose(_ notification: Notification) {
+        editor.onComplete = nil
+        editor.onCancel = nil
+        onClose?()
     }
 }
 
@@ -1599,6 +1741,9 @@ private enum ImageToolsPinGestureDiagnostics {
 
 private final class ImageToolsPinPanel: NSPanel, CapturePinWindow, HoverHintObstacleProviding {
     weak var hoverHintObstacle: NSWindow?
+    func allowsHoverHint(atWindowPoint point: NSPoint) -> Bool {
+        ImageToolsPinController.hoverTarget(at: convertPoint(toScreen: point)) === self
+    }
     var onKeyEquivalent: ((NSEvent) -> Bool)?
     var onOrderOut: (() -> Void)?
     override func orderOut(_ sender: Any?) {
@@ -1808,20 +1953,21 @@ private final class ImageToolsPinHUDPanel: NSPanel, PinActionHintWindow {
 }
 
 @MainActor
-private final class ImageToolsPinDragHandle: NSView {
+private final class ImageToolsDragHandle: NSView {
     var onMouseDown: ((NSEvent) -> Void)?
     var onMouseDragged: ((NSEvent) -> Void)?
     var onMouseUp: ((NSEvent) -> Void)?
     override var intrinsicContentSize: NSSize { CGSize(width: 26, height: 28) }
     override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
     override func draw(_ dirtyRect: NSRect) {
-        let symbol = NSImage(systemSymbolName: "arrow.up.and.down.and.arrow.left.and.right", accessibilityDescription: L("移动贴图"))
+        let symbol = NSImage(systemSymbolName: "arrow.up.and.down.and.arrow.left.and.right", accessibilityDescription: accessibilityLabel())
         symbol?.withSymbolConfiguration(.init(paletteColors: [ToolbarPalette.secondaryInk]))?.draw(
             in: CGRect(x: bounds.midX - 8, y: bounds.midY - 8, width: 16, height: 16))
     }
     override func mouseDown(with event: NSEvent) {
         ActionHoverHint.shared.dismiss(for: self)
-        onMouseDown?(event)
+        if let onMouseDown { onMouseDown(event) }
+        else { window?.performDrag(with: event) }
     }
     override func mouseDragged(with event: NSEvent) { onMouseDragged?(event) }
     override func mouseUp(with event: NSEvent) { onMouseUp?(event) }
@@ -1956,8 +2102,6 @@ private final class ImageToolsPinController: NSWindowController, NSWindowDelegat
     private var imageView: ImageToolsPinImageView?
     private var textView: ImageToolsPinTextView?
     private var inlineEditor: InlineAnnotationView?
-    private var beforeEditingFrame: CGRect?
-    private var inlineWindowFrame: CGRect?
     private var textColorButtons: [NSButton] = []
     private var textStyleButtons: [NSButton] = []
     private var textSizeControl: AnnotationSizeControl?
@@ -1972,7 +2116,6 @@ private final class ImageToolsPinController: NSWindowController, NSWindowDelegat
     private var imageFrame: CGRect?
     private var lastPresentedHostFrame: CGRect?
     private var isUpdatingImageHost = false
-    private var beforeEditingImageFrame: CGRect?
     private var minimumImageScale: CGFloat = 0.05
     private var hudScreenPoint: CGPoint?
     // Recompute only when the source image changes, never while zooming or selecting.
@@ -2188,7 +2331,7 @@ private final class ImageToolsPinController: NSWindowController, NSWindowDelegat
     }
     private func configureHUD() {
         toolbar.onDisplayMetricsChanged = { [weak self] in self?.layoutHUD() }
-        let handle = ImageToolsPinDragHandle()
+        let handle = ImageToolsDragHandle()
         handle.patchHoverHint = L("拖动移动贴图")
         handle.setAccessibilityLabel(L("移动贴图"))
         handle.onMouseDown = { [weak self] in self?.beginMoving(with: $0) }
@@ -2332,14 +2475,34 @@ private final class ImageToolsPinController: NSWindowController, NSWindowDelegat
             && window.frame.insetBy(dx: -8, dy: -8).contains(point) && hud.frame.insetBy(dx: -8, dy: -8).contains(point)
     }
 
+    fileprivate static func hoverTarget(at point: CGPoint) -> NSWindow? {
+        // Point hits can still report the old stack immediately after order(.above).
+        // Resolve the visible pixel against the same window order as beginHover.
+        orderedPinWindows.first { panel in
+            guard panel.frame.contains(point) else { return false }
+            guard let pin = panel.windowController as? ImageToolsPinController, pin.inlineEditor == nil,
+                  pin.imageHasTransparency, let image = pin.imageView?.image, let frame = pin.imageFrame else { return true }
+            let pixel = 1 / panel.backingScaleFactor
+            return NSImage(cgImage: image, size: .zero).hitTest(
+                CGRect(x: point.x, y: point.y, width: pixel, height: pixel),
+                withDestinationRect: frame, context: nil, hints: nil, flipped: false)
+        }
+    }
+
     override func mouseEntered(with event: NSEvent) {
-        guard inlineEditor == nil, window?.isVisible == true else { return }
+        // Reordering can deliver tracking events for covered pins. Check the hit
+        // before restoring the previous pin, which would itself change the hit.
+        guard inlineEditor == nil, window?.isVisible == true, let target = event.window,
+              let point = screenPoint(for: event), Self.hoverTarget(at: point) === target else { return }
         hoverTransition?.cancel()
         hoveredWindows.insert(event.windowNumber)
+        if Self.hoveredPin === self, hud?.isVisible == true { return }
         // Another pin may occupy the gap on the way from the current pin to its toolbar.
-        if let previous = Self.hoveredPin, previous !== self, let point = screenPoint(for: event),
-           previous.isInToolbarGap(point) {
-            let work = DispatchWorkItem { [weak self] in self?.beginHover() }
+        if let previous = Self.hoveredPin, previous !== self, previous.isInToolbarGap(point) {
+            let work = DispatchWorkItem { [weak self, weak target] in
+                guard let target, Self.hoverTarget(at: point) === target else { return }
+                self?.beginHover()
+            }
             hoverTransition = work
             DispatchQueue.main.asyncAfter(deadline: .now() + Self.toolbarCrossingDelay, execute: work)
         } else { beginHover() }
@@ -2758,10 +2921,7 @@ private final class ImageToolsPinController: NSWindowController, NSWindowDelegat
     @objc func annotateImage() {
         guard inlineEditor == nil, let imageView, let window else { return }
         WindowActivationCoordinator.shared.register(window)
-        beforeEditingFrame = window.frame
-        beforeEditingImageFrame = imageFrame
-        let handle = ImageToolsPinDragHandle()
-        handle.patchHoverHint = L("拖动移动贴图")
+        let handle = ImageToolsDragHandle()
         handle.onMouseDown = { [weak self] in self?.beginMoving(with: $0) }
         handle.onMouseDragged = { [weak self] in self?.continueMoving(with: $0) }
         handle.onMouseUp = { [weak self] in self?.endMoving(with: $0) }
@@ -2780,12 +2940,9 @@ private final class ImageToolsPinController: NSWindowController, NSWindowDelegat
         let visible = screenArea.insetBy(dx: 20, dy: 20)
         let backingScale = NSScreen.screens.first { $0.visibleFrame == screenArea }?.backingScaleFactor
             ?? window.backingScaleFactor
-        let preferredWidth = editor.preferredWindowSize(maximum: visible.size, backingScaleFactor: backingScale).width
-        let size = CGSize(width: preferredWidth,
-                          height: min(visible.height, max(480, window.frame.height)))
-        window.setFrame(Self.frameFittingVisibleArea(CGRect(x: window.frame.minX, y: window.frame.maxY - size.height,
-            width: size.width, height: size.height), in: visible), display: true)
-        inlineWindowFrame = window.frame
+        let frame = editor.initialWindowFrame(in: visible, backingScaleFactor: backingScale,
+                                              preferredHeight: max(480, window.frame.height))
+        window.setFrame(frame, display: false)
         editor.frame = surface.bounds; editor.autoresizingMask = [.width, .height]
         surface.addSubview(editor); editor.fitImage()
         selectPin(); window.makeFirstResponder(editor.canvas)
@@ -2805,15 +2962,7 @@ private final class ImageToolsPinController: NSWindowController, NSWindowDelegat
             imageHasTransparency = ImageToolsUI.hasTransparentPixels(image)
             imageView.needsDisplay = true
         }
-        if let frame = beforeEditingFrame, let start = inlineWindowFrame, let window {
-            let restored = frame.offsetBy(dx: window.frame.minX - start.minX, dy: window.frame.minY - start.minY)
-            if let original = beforeEditingImageFrame {
-                imageFrame = original.offsetBy(dx: window.frame.minX - start.minX, dy: window.frame.minY - start.minY)
-            } else { window.setFrame(Self.frameFittingVisibleArea(restored, in: visibleArea()), display: true) }
-        }
-        beforeEditingFrame = nil
-        beforeEditingImageFrame = nil
-        inlineWindowFrame = nil
+        // Editor moves and resizes only affect the panel. Rebuild it from the pin's unchanged imageFrame.
         updateScale(); selectPin()
     }
     private func replaceImage(_ image: CGImage) {

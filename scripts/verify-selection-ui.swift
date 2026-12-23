@@ -234,6 +234,9 @@ private struct SelectionUIVerification {
             run("leaving full-screen clears stale hover and uses a selection cursor") { try verifyFullScreenInteraction(image) }
             run("full-screen completion stays visible with Dock insets and narrow displays") { try verifyFullScreenCompletion(image) }
             run("toolbar buttons remain clickable after repositioning") { try verifyToolbar(image) }
+            run("screenshot grip moves the toolbar only, preserves its position and restores automatic placement") {
+                try verifyToolbarGrip(image)
+            }
             run("four screenshot modes retain a grouped main bar and unique native selected state") { try verifyFourModes(image) }
             run("mode changes preserve the old result until a valid new result commits") { try verifyModePreservation(image) }
             run("window and full-screen resize become free rectangle selections") { try verifyModeResize(image) }
@@ -822,7 +825,7 @@ private struct SelectionUIVerification {
                 try require(row.filter { $0.state == .on }.map(\.title) == [title],
                             "The requested screenshot mode does not have a unique selected state")
                 try require(Set(row.map { $0.frame.midY }).count == 1,
-                            "A screenshot mode wrapped onto a separate visual line")
+                            "A screenshot mode wrapped at \(size) with \(title) selected: \(row.map(\.frame))")
                 for button in row {
                     let rect = f.root.convert(button.bounds, from: button)
                     try require(f.root.bounds.contains(rect) && isHit(f.hit(at: f.center(of: button)), inside: button),
@@ -1253,6 +1256,71 @@ private struct SelectionUIVerification {
         }
     }
 
+    @MainActor private static func verifyToolbarGrip(_ image: CGImage) throws {
+        let size = CGSize(width: 1280, height: 800)
+        let safe = CGRect(x: 52, y: 48, width: 1200, height: 720)
+        let rect = CGRect(x: 200, y: 280, width: 580, height: 300)
+        let f = SelectionUIFixture(source: image, size: size, toolbarArea: safe)
+        f.root.verificationSelect(rect)
+        let bar = f.root.verificationToolbar
+        guard let grip = bar.rows.first?.first as? SelectionToolbarGrip else {
+            throw SelectionUIFailure(description: "Missing leading screenshot toolbar grip")
+        }
+        let automatic = bar.frame
+        let windowFrame = f.window.frame
+        let start = f.center(of: grip)
+        try require(grip.patchHoverHint?.contains("双击") == true && f.hit(at: start) === grip,
+                    "The grip is not discoverable or cannot receive clicks")
+        grip.mouseDown(with: f.mouse(.leftMouseDown, at: start))
+        for dy in [CGFloat(60), 200] {
+            grip.mouseDragged(with: f.mouse(.leftMouseDragged, at: CGPoint(x: start.x + 44, y: start.y + dy)))
+            try require(bar.frame == automatic.offsetBy(dx: 44, dy: dy), "Toolbar jumped during a continuous drag")
+        }
+        let moved = f.center(of: grip)
+        grip.mouseUp(with: f.mouse(.leftMouseUp, at: moved))
+        try f.button("箭头").performClick(nil)
+        try f.setParameter("标注颜色:蓝色")
+        try f.setParameter("标注粗细:8")
+        try require(f.center(of: grip) == moved && f.hit(at: moved) === grip,
+                    "Expanding or changing tool parameters displaced the grip")
+        try f.routedGesture(from: moved, to: CGPoint(x: -100, y: -100))
+        try require(safe.contains(bar.frame) && bar.frame.origin == safe.origin,
+                    "Dragged toolbar crossed the left or bottom display inset")
+        try f.routedGesture(from: f.center(of: grip), to: CGPoint(x: 2000, y: 1600))
+        try require(safe.contains(bar.frame) && safe.maxX - bar.frame.maxX < 1 && safe.maxY - bar.frame.maxY < 1,
+                    "Dragged toolbar crossed the right or top display inset")
+        try f.button("箭头").performClick(nil)
+        try f.doubleClick(at: f.center(of: grip))
+        try require(bar.frame == automatic && f.actions.isEmpty && f.root.verificationSelection == rect
+                    && f.window.frame == windowFrame && f.root.verificationCanvas.annotations.isEmpty,
+                    "Double-click did not reset placement or the grip modified the capture")
+        f.root.verificationSelect(rect.offsetBy(dx: 0, dy: 80))
+        try require(bar.frame != automatic, "Automatic placement did not resume following the selection")
+
+        for mode in [ScreenshotSelectionMode.rectangle, .window, .screen, .subject] {
+            let fresh = SelectionUIFixture(source: image, size: size, toolbarArea: safe, initialMode: mode)
+            // Match RegionSelector.show: lay out again after the fixture is attached
+            // to the window so the initial position uses the actual backing scale.
+            fresh.root.setScreenshotMode(mode, startAnalysis: false)
+            if mode == .screen { fresh.root.verificationFullScreen() }
+            let toolbar = fresh.root.verificationToolbar
+            guard let handle = toolbar.rows.first?.first as? SelectionToolbarGrip else {
+                throw SelectionUIFailure(description: "Missing grip in \(mode)")
+            }
+            let origin = fresh.center(of: handle)
+            let destination = CGPoint(x: origin.x, y: origin.y + 80)
+            try fresh.routedGesture(from: origin, to: destination)
+            try require(fresh.center(of: handle) == destination && fresh.actions.isEmpty,
+                        "Grip in \(mode) moved from \(origin) to \(fresh.center(of: handle)), expected \(destination)")
+        }
+        for purpose in [CaptureSelectionPurpose.text, .record, .scroll] {
+            let other = SelectionUIFixture(source: image, purpose: purpose)
+            other.root.verificationSelect(rect)
+            try require(!other.toolbarItems.contains { $0 is SelectionToolbarGrip },
+                        "Screenshot grip leaked into \(purpose) selection")
+        }
+    }
+
     @MainActor private static func verifyCandidate(_ image: CGImage) throws {
         let candidate = CGRect(x: 120, y: 200, width: 440, height: 280)
         let f = SelectionUIFixture(source: image, candidates: [candidate])
@@ -1309,6 +1377,14 @@ private struct SelectionUIVerification {
         let direct = SelectionUIFixture(source: image, candidates: [candidate], purpose: .scroll)
         try direct.routedGesture(from: body.origin, to: CGPoint(x: body.maxX, y: body.maxY))
         try require(direct.root.verificationSelection == body, "Default scrolling mode cannot drag a rectangle")
+        let selector = RegionSelector()
+        var delivered: CaptureRegion?
+        selector.verificationAttachProductionAction(direct.root) { action, region, frame in
+            if action == .scroll, frame != nil { delivered = region }
+        }
+        try direct.button("确认").performClick(nil)
+        try require(delivered?.rect == body.offsetBy(dx: 1200, dy: -200) && delivered?.displayID == 17,
+                    "Scroll confirmation must hand the selected display and seed to the outline immediately")
         let marked = try preparedAnnotationFixture(image, tool: "方框")
         try marked.routedGesture(from: CGPoint(x: 220, y: 400), to: CGPoint(x: 280, y: 350))
         let count = marked.root.verificationCanvas.annotations.count

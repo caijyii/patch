@@ -33,7 +33,9 @@ enum ToolbarPalette {
     static let ink = AppTheme.color(NSColor(srgbRed: 45 / 255, green: 57 / 255, blue: 68 / 255, alpha: 1), NSColor(srgbRed: 0.88, green: 0.91, blue: 0.94, alpha: 1))
     static let secondaryInk = AppTheme.color(NSColor(srgbRed: 89 / 255, green: 106 / 255, blue: 121 / 255, alpha: 1), NSColor(srgbRed: 0.69, green: 0.75, blue: 0.81, alpha: 1))
     static let selectedInk = AppTheme.color(NSColor(srgbRed: 20 / 255, green: 43 / 255, blue: 63 / 255, alpha: 1), NSColor(srgbRed: 0.93, green: 0.97, blue: 1, alpha: 1))
-    static let workspace = AppTheme.color(NSColor(srgbRed: 0.93, green: 0.94, blue: 0.95, alpha: 1), NSColor(srgbRed: 0.18, green: 0.20, blue: 0.22, alpha: 1))
+    // Outside marks export onto white, so the canvas stays light in both appearances.
+    static let workspace = AppTheme.color(NSColor(srgbRed: 246 / 255, green: 247 / 255, blue: 248 / 255, alpha: 1),
+                                          NSColor(srgbRed: 230 / 255, green: 233 / 255, blue: 236 / 255, alpha: 1))
     static let surface = AppTheme.color(NSColor.white, NSColor(srgbRed: 0.14, green: 0.16, blue: 0.18, alpha: 1))
     static let border = AppTheme.color(NSColor(srgbRed: 224 / 255, green: 229 / 255, blue: 233 / 255, alpha: 1), NSColor(srgbRed: 0.32, green: 0.36, blue: 0.40, alpha: 1))
     static let selectedFill = AppTheme.color(NSColor(srgbRed: 231 / 255, green: 234 / 255, blue: 238 / 255, alpha: 1), NSColor(srgbRed: 0.27, green: 0.38, blue: 0.48, alpha: 1))
@@ -65,11 +67,14 @@ enum StickerCatalog {
     private static let directory: URL? = {
         var candidates: [URL] = []
         if let resources = Bundle.main.resourceURL { candidates.append(resources.appendingPathComponent("PatchStickers")) }
+        #if !PATCH_APP_BUNDLE
+        // Command-line probes need the source tree. Keep the build machine's path out of the app.
         if Bundle.main.bundleURL.pathExtension != "app" {
             candidates.append(URL(fileURLWithPath: FileManager.default.currentDirectoryPath).appendingPathComponent("Resources/PatchStickers"))
             candidates.append(URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent()
                 .deletingLastPathComponent().appendingPathComponent("Resources/PatchStickers"))
         }
+        #endif
         return candidates.first { FileManager.default.fileExists(atPath: $0.appendingPathComponent("manifest.json").path) }
     }()
     private static let allItems: [Item] = {
@@ -117,7 +122,7 @@ enum StickerCatalog {
 
 /// A solid porcelain surface shared by toolbars and their auxiliary panels.
 class ToolbarMaterialView: NSView {
-    enum Role { case primary, parameter }
+    enum Role { case primary, parameter, windowHeader }
     let role: Role
     // Retain the initializer contract for callers that used window blending.
     let blendingMode: NSVisualEffectView.BlendingMode
@@ -129,7 +134,11 @@ class ToolbarMaterialView: NSView {
         self.blendingMode = blendingMode
         super.init(frame: .zero)
         wantsLayer = true
-        layer?.cornerRadius = role == .primary ? 7 : 6
+        switch role {
+        case .primary: layer?.cornerRadius = 7
+        case .parameter: layer?.cornerRadius = 6
+        case .windowHeader: layer?.cornerRadius = 0
+        }
         layer?.masksToBounds = true
         refreshMaterial()
         NSWorkspace.shared.notificationCenter.addObserver(self, selector: #selector(accessibilityChanged),
@@ -141,6 +150,10 @@ class ToolbarMaterialView: NSView {
     override func draw(_ dirtyRect: NSRect) {
         ToolbarPalette.surface.setFill()
         bounds.fill()
+        if role == .windowHeader {
+            borderColor.setFill()
+            CGRect(x: 0, y: 0, width: bounds.width, height: 1).fill()
+        }
     }
 
     @objc private func accessibilityChanged(_ notification: Notification) { refreshMaterial() }
@@ -153,18 +166,90 @@ class ToolbarMaterialView: NSView {
         effectiveAppearance.performAsCurrentDrawingAppearance { updateMaterialColors() }
     }
 
+    private var borderColor: NSColor {
+        NSWorkspace.shared.accessibilityDisplayShouldIncreaseContrast
+            ? ToolbarPalette.secondaryInk.withAlphaComponent(0.7) : ToolbarPalette.border
+    }
+
     private func updateMaterialColors() {
         layer?.backgroundColor = ToolbarPalette.surface.cgColor
-        layer?.borderWidth = 1
-        layer?.borderColor = NSWorkspace.shared.accessibilityDisplayShouldIncreaseContrast
-            ? ToolbarPalette.secondaryInk.withAlphaComponent(0.7).cgColor
-            : ToolbarPalette.border.cgColor
+        layer?.borderWidth = role == .windowHeader ? 0 : 1
+        layer?.borderColor = borderColor.cgColor
         needsDisplay = true
+    }
+}
+
+/// The six dots move just the floating tools. The four-arrow handle on a
+/// pin or annotation workspace continues to move its entire window.
+final class SelectionToolbarGrip: NSView {
+    var onMove: ((CGPoint?) -> Void)?
+    var onDragEnd: (() -> Void)?
+    private(set) var isDragging = false
+    private var grabOffset: CGPoint?
+
+    init(hint: String = L("拖动移动工具栏 · 双击恢复自动定位")) {
+        super.init(frame: .zero)
+        patchHoverHint = hint
+        setAccessibilityElement(true)
+        setAccessibilityRole(.handle)
+        setAccessibilityLabel(L("移动工具栏"))
+    }
+    required init?(coder: NSCoder) { fatalError("init(coder:) is not supported") }
+
+    override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
+    override func resetCursorRects() { addCursorRect(bounds, cursor: .openHand) }
+    override func draw(_ dirtyRect: NSRect) {
+        let step: CGFloat = bounds.height >= ToolbarMetrics.comfortable.buttonHeight ? 6 : 5
+        let diameter = step * 0.55
+        ToolbarPalette.secondaryInk.setFill()
+        for column in [-0.5, 0.5] as [CGFloat] {
+            for row in -1...1 {
+                let x = bounds.midX + column * step - diameter / 2
+                let y = bounds.midY + CGFloat(row) * step - diameter / 2
+                NSBezierPath(ovalIn: CGRect(x: x, y: y, width: diameter, height: diameter)).fill()
+            }
+        }
+    }
+
+    override func mouseDown(with event: NSEvent) {
+        ActionHoverHint.shared.dismiss(for: self)
+        grabOffset = nil
+        isDragging = false
+        if event.clickCount == 2 {
+            onMove?(nil)
+            return
+        }
+        guard let toolbar = superview else { return }
+        let frame = toolbar.convert(toolbar.bounds, to: nil)
+        grabOffset = CGPoint(x: event.locationInWindow.x - frame.minX, y: event.locationInWindow.y - frame.maxY)
+        NSCursor.closedHand.set()
+    }
+
+    override func mouseDragged(with event: NSEvent) {
+        guard let grabOffset else { return }
+        isDragging = true
+        NSCursor.closedHand.set()
+        onMove?(CGPoint(x: event.locationInWindow.x - grabOffset.x, y: event.locationInWindow.y - grabOffset.y))
+    }
+
+    override func mouseUp(with event: NSEvent) {
+        grabOffset = nil
+        if isDragging {
+            isDragging = false
+            onDragEnd?()
+        }
+        (bounds.contains(convert(event.locationInWindow, from: nil)) ? NSCursor.openHand : .arrow).set()
     }
 }
 
 /// A passive divider between groups in the same toolbar strip.
 final class ToolbarSeparator: NSView {
+    private(set) var keepsFollowingGroupTogether = false
+    static func beforeGroup() -> ToolbarSeparator {
+        let separator = ToolbarSeparator()
+        separator.keepsFollowingGroupTogether = true
+        return separator
+    }
     var toolbarMetrics = ToolbarMetrics.compact { didSet { invalidateIntrinsicContentSize(); needsDisplay = true } }
     override var intrinsicContentSize: NSSize { CGSize(width: 8, height: toolbarMetrics.buttonHeight) }
     override func hitTest(_ point: NSPoint) -> NSView? { nil }
@@ -576,7 +661,7 @@ final class AnnotationControls {
         undoButton.imagePosition = .imageOnly
         undoButton.toolTip = L("撤销标注（⌘Z）")
         let symbols: [ImageToolsTool: String] = [.arrow: "arrow.up.right", .rectangle: "rectangle", .ellipse: "circle",
-            .number: "number.circle", .pen: SelectionButton.annotationSymbol, .mosaic: "square.grid.3x3.fill", .sticker: "leaf"]
+            .number: "number.circle", .pen: "paintbrush.pointed", .mosaic: "square.grid.3x3.fill", .sticker: "leaf"]
         for tool in Self.displayOrder {
             let button = SelectionButton(tool.rawValue, symbol: symbols[tool]) { [weak self] in self?.choose(tool: tool) }
             if tool == .text { button.image = SelectionButton.textAnnotationImage }
@@ -1112,14 +1197,23 @@ final class SelectionToolbar: NSView {
     private var surfaces: [ToolbarRowSurface] = []
     private var rowRules: [ToolbarRowRule] = []
     private let blendingMode: NSVisualEffectView.BlendingMode
+    private let windowDragHandle: NSView?
 
-    init(blendingMode: NSVisualEffectView.BlendingMode = .withinWindow) {
+    init(blendingMode: NSVisualEffectView.BlendingMode = .withinWindow, windowDragHandle: NSView? = nil) {
         self.blendingMode = blendingMode
+        self.windowDragHandle = windowDragHandle
         super.init(frame: .zero)
         wantsLayer = true
         layer?.backgroundColor = NSColor.clear.cgColor
     }
     required init?(coder: NSCoder) { fatalError("init(coder:) is not supported") }
+
+    override func hitTest(_ point: NSPoint) -> NSView? {
+        let hit = super.hitTest(point)
+        // Give empty header space the handle's drag behavior, preserving native control hits.
+        if hit === self, let windowDragHandle { return windowDragHandle }
+        return hit
+    }
 
     private final class ToolbarRowSurface: ToolbarMaterialView {
         override func hitTest(_ point: NSPoint) -> NSView? { nil }
@@ -1172,8 +1266,20 @@ final class SelectionToolbar: NSView {
                     let width = itemWidth(item, limit: widthLimit)
                     let lineLimit = rowLimit - horizontalInset
                         - (pinsActions && lineTop == firstLine ? groupWidth + itemGap : 0)
-                    if item is ToolbarSeparator {
-                        let nextWidth = items.dropFirst(index + 1).first(where: { !($0 is ToolbarSeparator) })
+                    if let separator = item as? ToolbarSeparator {
+                        let following = items.dropFirst(index + 1)
+                        if separator.keepsFollowingGroupTogether, x > horizontalInset {
+                            // Wrap before the group if it fits on a fresh line. Otherwise
+                            // fall back to individual buttons, keeping every action reachable.
+                            let group = following.prefix { !($0 is ToolbarSeparator) }
+                            let span = group.reduce(CGFloat(0)) { $0 + itemGap + itemWidth($1, limit: widthLimit) }
+                            if x + width + span > lineLimit, span - itemGap <= rowLimit - 2 * horizontalInset {
+                                separator.isHidden = true
+                                lineTop += spacing.line; x = horizontalInset
+                                continue
+                            }
+                        }
+                        let nextWidth = following.first(where: { !($0 is ToolbarSeparator) })
                             .map { itemWidth($0, limit: widthLimit) }
                         item.isHidden = x == horizontalInset || nextWidth == nil || x + width + itemGap + (nextWidth ?? 0) > lineLimit
                         if item.isHidden { continue }
@@ -1202,7 +1308,7 @@ final class SelectionToolbar: NSView {
             if let maxHeight, height > maxHeight { continue }
             break
         }
-        let size = CGSize(width: min(widthLimit, widest), height: height)
+        let size = CGSize(width: windowDragHandle == nil ? min(widthLimit, widest) : widthLimit, height: height)
         let trailingIndices = trailingActions.compactMap { action in placements.firstIndex { $0.0 === action } }
         if !trailingIndices.isEmpty, trailingIndices.count == trailingActions.count,
            let last = trailingIndices.last,
@@ -1213,7 +1319,7 @@ final class SelectionToolbar: NSView {
         let surfaceCount = rowFrames.isEmpty ? 0 : 1
         while surfaces.count > surfaceCount { surfaces.removeLast().removeFromSuperview() }
         while surfaces.count < surfaceCount {
-            let surface = ToolbarRowSurface(role: .primary, blendingMode: blendingMode)
+            let surface = ToolbarRowSurface(role: windowDragHandle == nil ? .primary : .windowHeader, blendingMode: blendingMode)
             surfaces.append(surface)
             addSubview(surface, positioned: .below, relativeTo: nil)
         }

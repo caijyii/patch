@@ -3,7 +3,7 @@
 set -euo pipefail
 source "$(dirname "$0")/environment.sh"
 cd "$screenleaf_root"
-release_tag="${1:-v0.1.6}"
+release_tag="${1:-v0.1.7}"
 if [[ ! "$release_tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-preview\.[0-9]+)?$ ]]; then
     echo 'Expected a tag such as v0.1.0 or v0.1.0-preview.1' >&2
     exit 1
@@ -28,9 +28,21 @@ app_path="$output_dir/Patch.app"
 /usr/libexec/PlistBuddy -c 'Set :CFBundleDisplayName Patch' "$app_path/Contents/Info.plist"
 codesign --force --sign - --entitlements Distribution/Patch.entitlements "$app_path"
 codesign --verify --deep --strict --verbose=2 "$app_path"
+python3 - "$app_path" <<'PY'
+import json, pathlib, sys
+contents = pathlib.Path(sys.argv[1]) / 'Contents'
+stickers = contents / 'Resources/PatchStickers'
+expected = {'manifest.json', 'sources.json', 'LICENSE'}
+expected.update(item['file'] for item in json.loads((stickers / 'manifest.json').read_text()))
+actual = {str(p.relative_to(stickers)) for p in stickers.rglob('*') if p.is_file()}
+if actual != expected:
+    raise SystemExit(f'Unexpected or missing sticker files: {sorted(actual ^ expected)}')
+if b'/Users/' in (contents / 'MacOS/Patch').read_bytes():
+    raise SystemExit('Found a local user path in the release binary')
+PY
 archive_name="Patch-${release_tag#v}-macOS-arm64.zip"
 # Resource forks, Finder metadata and local extended attributes are not needed.
-COPYFILE_DISABLE=1 ditto -c -k --norsrc --noextattr --keepParent "$app_path" "$output_dir/$archive_name"
+COPYFILE_DISABLE=1 ditto -c -k --zlibCompressionLevel 9 --norsrc --noextattr --keepParent "$app_path" "$output_dir/$archive_name"
 dmg_name="${archive_name%.zip}.dmg"
 bash scripts/package-dmg.sh "$app_path" "$output_dir/$dmg_name"
 cp docs/install.md "$output_dir/INSTALL.md"

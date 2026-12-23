@@ -21,6 +21,7 @@ See the [installation guide](install.en.md) for setup and updates, and the [rele
 - Hover to identify a window and click to select it, or drag a region. Press `R` for free selection or `W` for window selection.
 - Start a scrolling capture from the regular screenshot toolbar to capture the same region again. Existing annotations require confirmation before clearing; canceling keeps the original screenshot.
 - Scroll automatically or manually. You can finish, save, pin, extract text, or annotate at any time. Unmatched frames are skipped; automatic mode switches to manual so you can continue scrolling or export the existing result.
+- Drag the six-dot handle on the left to move the toolbar, status, and preview together. Dragging stops automatic scrolling and keeps the stitched image so you can continue scrolling manually. Double-click the handle to restore automatic panel placement.
 - Confirming Reselect starts a new capture. Press Esc to keep the previous result and return to the paused state.
 - Captures retain the original pixels and support lossless PNG export. Dynamic layouts or multiple scrollable areas may not stitch reliably; fixed headers and overlays may remain or repeat. At the memory budget or height limit, save the current result before starting another segment.
 
@@ -39,7 +40,10 @@ See the [installation guide](install.en.md) for setup and updates, and the [rele
 
 ## Annotations
 
-- When annotating a scrolling capture or image pin, drag any window edge or corner to resize the workspace. The toolbar reflows while the image keeps its current zoom.
+- Click the pen tip icon to open Annotate. Select the paintbrush icon (Brush) to draw freehand.
+- In region, window, full-screen and subject captures, drag the six dots at the left of the floating toolbar to move just the toolbar. Double-click the handle to restore automatic placement. Each new capture starts with automatic placement.
+- When you annotate an image pin, a clipboard history image, or a scrolling capture, the workspace opens in the center of the current display. Drag the four-way arrow or an empty area of the top bar to move the entire window. For an existing desktop pin, Finish updates the pin and Cancel keeps the original image. Both return the pin to its previous position.
+- Drag any window edge or corner to resize the workspace. The toolbar reflows while the image keeps its current zoom.
 - Text annotations stay on one line when there is enough space to the right. Press Enter for a new line; click elsewhere on the canvas or finish the annotation to commit the text.
 
 ## Clipboard history
@@ -47,11 +51,13 @@ See the [installation guide](install.en.md) for setup and updates, and the [rele
 - Patch reads the current clipboard at startup and automatically collects images, plain and basic rich text, video files copied in Finder, and recordings saved through Patch while running. Collection has no toggle and cannot detect all sensitive content.
 - History stays only in process memory, is not written to disk, and is cleared on quit. Closing the home window leaves Patch running and collecting in the menu bar; choose Quit from the Patch menu to exit.
 - Text color, size, bold, and italic survive history previews, copying, and repinning. Changes to text or styles create a new entry; identical content and styles remain deduplicated.
-- Filter by images, text, or videos. Click a text or image card to pin it, or a video card to open it in the default app. Click Edit on an image card to annotate a pin and copy the result. The original record is preserved. Each record has separate Copy and Delete actions with hover descriptions. To paste text into another app, click Copy, return to the desired input, and press ⌘V. Copying preserves plain text and available basic rich text; the receiving app decides which styles it supports.
-- Clear removes only the selected category. Select All to clear every category.
-- Batch pinning uses recent images and text, regardless of the current filter. The default is 5 items, adjustable from 1 to 20 in More Settings.
+- Filter by images, text, or videos. Click a text or image card to pin it, or a video card to open it in the default app. Each record has separate Copy and Delete actions with hover descriptions. To paste text into another app, click Copy, return to the desired input, and press ⌘V. Copying preserves plain text and available basic rich text. The receiving app decides which styles it supports.
+- Click Annotate on an image card to open the workspace. Cancel closes it without creating a pin. Finish copies and pins the annotated image and keeps the original record. Copy and Save leave the workspace open without creating a pin.
+- Click the up arrow on a card to pin it to the top of history. You can pin up to 4 items across all categories. The most recently pinned item appears first. Click the green arrow again to return the item to its original date group.
+- Clear removes unpinned items in the selected category. In All, it removes unpinned items across all categories. You can delete a pinned item individually. Quitting Patch clears every item.
+- Batch pinning to the desktop uses images and text in their original capture order, newest first, regardless of filters or pins in history. The default is 5 items, adjustable from 1 to 20 in More Settings.
 - Video records retain only file references and thumbnails. Deleting a record does not delete the video. Copy the file again if it has been moved, deleted, or become inaccessible.
-- Text, images, and videos are limited to 100, 20, and 5 items respectively. Each category may evict its oldest records sooner if its memory limit is reached. See the [privacy notice](privacy-policy.en.md) for limits and data handling.
+- History holds up to 30 text clips, 20 images, and 5 videos, including pinned items. At the item or memory limit, Patch removes the oldest unpinned items in that category. If pinned items leave too little space, Patch keeps the existing items and warns that the new item was skipped. See the [privacy notice](privacy-policy.en.md) for limits and data handling.
 
 ## Screen recording
 

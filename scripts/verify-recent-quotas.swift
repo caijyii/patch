@@ -58,15 +58,15 @@ private struct QuotaFailure: Error { let message: String }
     }
     @MainActor static func quotas() throws {
         let store = RecentContentStore(), fixture = try image()
-        try require(store.textLimit == 100 && store.imageLimit == 20 && store.videoLimit == 5 && store.limit == 125,
+        try require(store.textLimit == 30 && store.imageLimit == 20 && store.videoLimit == 5 && store.limit == 55,
             "Default category counts changed")
         try require(store.textMemoryLimit == 8 * 1024 * 1024 && store.imageMemoryLimit == 128 * 1024 * 1024
             && store.videoMemoryLimit == 8 * 1024 * 1024, "Default category memory budgets changed")
         for scale in 1...20 { store.addImage(fixture, pixelScale: CGFloat(scale)) }
         let imageIDs = store.items.map(\.id)
-        for index in 0...100 { store.addText("text \(index)") }
+        for index in 0...30 { store.addText("text \(index)") }
         try require(store.items.filter(RecentContentStore.Filter.images.includes).map(\.id) == imageIDs
-            && store.items.filter(RecentContentStore.Filter.text.includes).count == 100, "Text count displaced images")
+            && store.items.filter(RecentContentStore.Filter.text.includes).count == 30, "Text count displaced images")
         let textIDs = store.items.filter(RecentContentStore.Filter.text.includes).map(\.id)
         store.addImage(fixture, pixelScale: 21)
         try require(store.items.filter(RecentContentStore.Filter.text.includes).map(\.id) == textIDs
@@ -90,6 +90,57 @@ private struct QuotaFailure: Error { let message: String }
         try require(legacy.items.count == 2, "Explicit legacy total count lost compatibility")
         legacy.setLimit(1); try require(legacy.items.count == 1, "Explicit setLimit lost compatibility")
         print("PASS: independent text/image count and byte quotas, oversized rejection, legacy explicit limits")
+    }
+    @MainActor static func historyPins() throws {
+        let store = RecentContentStore()
+        store.addText("first")
+        let first = store.items[0].id
+        store.toggleHistoryPin(first)
+        for index in 1...31 { store.addText("text \(index)") }
+        try require(store.items.count == 30 && store.items.last?.id == first && store.items[28].title == "text 3",
+                    "Pinned text must count toward 30 and outlive older unpinned records")
+        let image = try image()
+        store.addImage(image, pixelScale: 1)
+        let photo = store.items[0].id
+        store.toggleHistoryPin(photo)
+        for scale in 2...22 { store.addImage(image, pixelScale: CGFloat(scale)) }
+        try require(store.items.filter(RecentContentStore.Filter.images.includes).count == 20 &&
+                    store.items.contains { $0.id == photo }, "Image rollover removed a history pin")
+        let ids = store.items.map(\.id)
+        store.toggleHistoryPin(ids[1]); store.toggleHistoryPin(ids[2])
+        store.toggleHistoryPin(ids[0])
+        try require(store.pinnedIDs == [ids[2], ids[1], photo, first] && store.notice != nil,
+                    "A fifth history pin silently displaced another category")
+        store.toggleHistoryPin(first); store.toggleHistoryPin(first)
+        store.addText("first"); store.addImage(image, pixelScale: 1)
+        try require(store.pinnedIDs == [first, ids[2], ids[1], photo] && store.items.map(\.id) == ids,
+                    "Recopy or repin changed capture order or lost a pin")
+        store.clear(.text)
+        try require(store.items.filter(RecentContentStore.Filter.text.includes).map(\.id) == [first] && store.items.count == 21,
+                    "Filtered clearing did not preserve pinned text and all images")
+        store.clear()
+        try require(store.items.count == 4 && store.items.allSatisfy { store.isPinned($0.id) }
+                    && store.memoryUsage == store.items.reduce(0) { $0 + $1.memoryCost }, "Clear did not retain exactly the pins")
+        store.remove(first)
+        try require(!store.isPinned(first) && store.items.count == 3, "Explicit deletion did not release a pin")
+        store.endSession()
+        try require(store.pinnedIDs.isEmpty && store.items.isEmpty && store.memoryUsage == 0, "Exit kept history or pin state")
+        for limited in [RecentContentStore(textMemoryLimit: 10), RecentContentStore(memoryLimit: 10)] {
+            limited.addText("1234567")
+            let id = limited.items[0].id
+            limited.toggleHistoryPin(id)
+            limited.addText("old")
+            let before = limited.items.map(\.id)
+            limited.addText("size")
+            try require(limited.notice != nil && limited.items.map(\.id) == before && limited.memoryUsage == 10,
+                        "An impossible insertion evicted other items before discovering a pinned memory conflict")
+            limited.addText("new")
+            try require(limited.items.first?.title == "new" && limited.items.last?.id == id && limited.notice == nil,
+                        "Pinned memory did not allow a replacement that fits")
+            limited.toggleHistoryPin(id); limited.addText("size")
+            try require(!limited.items.contains { $0.id == id }, "Unpinned records must age out normally")
+        }
+        print("PASS: four cross-category pins, capture order, repinning, quota protection, selective clearing, deletion and exit")
     }
     @MainActor static func videos(in root: URL) async throws {
         let first = root.appendingPathComponent("fixture.mov")
@@ -160,6 +211,21 @@ private struct QuotaFailure: Error { let message: String }
         store.addVideo(invalid)
         try await waitFor("Overwritten movie was not refreshed") { store.items.first?.id != priorID }
         try require(store.items.count == 1 && store.items[0].thumbnail != nil, "Overwritten URL retained a stale duplicate")
+        let pinnedVideo = store.items[0].id
+        store.toggleHistoryPin(pinnedVideo)
+        try Data("replaced in place".utf8).write(to: invalid)
+        store.addVideo(invalid)
+        try await waitFor("Pinned replacement was not refreshed") { store.items.first?.thumbnail == nil }
+        try require(store.items.first?.id == pinnedVideo && store.pinnedIDs == [pinnedVideo],
+                    "Replacing a video lost its history pin or created a stale pin")
+        for url in urls.prefix(5) {
+            store.addVideo(url)
+            try await waitFor("Video rollover lost the new reference") { store.items.first?.title == url.lastPathComponent }
+        }
+        try require(store.items.count == 5 && store.items.last?.id == pinnedVideo, "Video rollover evicted the pin")
+        store.clear(.videos)
+        try require(store.items.map(\.id) == [pinnedVideo], "Clearing videos lost the pin")
+        store.toggleHistoryPin(pinnedVideo)
         store.clear()
         try require(FileManager.default.fileExists(atPath: first.path), "Clearing history deleted a source movie")
         print("PASS: five video references, thumbnail/duration, multi-file pasteboard, recopy deduplication, clear races, file replacement and missing files")
@@ -173,7 +239,7 @@ private struct QuotaFailure: Error { let message: String }
         do {
             let root = URL(fileURLWithPath: CommandLine.arguments[1]).appendingPathComponent(UUID().uuidString)
             try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
-            try quotas(); try await videos(in: root)
+            try quotas(); try historyPins(); try await videos(in: root)
         } catch { print("FAIL: \(error)"); exit(1) }
     }
 }

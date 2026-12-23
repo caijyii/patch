@@ -76,6 +76,7 @@ private struct VideoUIFailure: Error, CustomStringConvertible {
         try png.write(to: url)
     }
     @MainActor private static func verifyTargets(_ content: NSView, id: UUID) throws {
+        let historyPin = try button(in: content, id: id, action: "toggleHistoryPin:")
         let copy = try button(in: content, id: id, action: "copyItem:")
         let remove = try button(in: content, id: id, action: "removeItem:")
         guard let card = copy.superview, card === remove.superview else {
@@ -91,7 +92,9 @@ private struct VideoUIFailure: Error, CustomStringConvertible {
                     && metadata.frame.maxX + 8 <= copy.frame.minX
                     && metadata.intrinsicContentSize.width <= metadata.bounds.width,
                     "Video type/time is clipped or does not share the copy/delete row")
-        for control in [copy, remove] {
+        try require(metadata.frame.maxX + 8 <= historyPin.frame.minX && historyPin.frame.maxX <= copy.frame.minX,
+                    "Video pin-to-top overlaps the timestamp or Copy")
+        for control in [historyPin, copy, remove] {
             guard let parent = content.superview else { throw VideoUIFailure(description: "History is detached") }
             let center = control.convert(CGPoint(x: control.bounds.midX, y: control.bounds.midY), to: parent)
             try require(content.hitTest(center) === control, "Card intercepts the \(String(describing: control.action)) hit target")
@@ -176,6 +179,13 @@ private struct VideoUIFailure: Error, CustomStringConvertible {
         print("PASS: video filtering, narrow light/dark Chinese/English layout and independent copy/delete hit targets")
         AppLocalization.language = .simplifiedChinese
         history.reload()
+        let clear = descendants(content).compactMap { $0 as? NSButton }.first { $0.identifier?.rawValue == "history.clear" }!
+        try require(clear.toolTip == "清空视频记录，保留置顶记录", "Video clear does not explain pin retention")
+        try button(in: content, id: item.id, action: "toggleHistoryPin:").performClick(nil)
+        try require(store.pinnedIDs == [item.id] && !clear.isEnabled && openRequests.isEmpty && pinned.isEmpty,
+                    "Pinning in history opened a player or desktop pin, or allowed clearing the pinned video")
+        try button(in: content, id: item.id, action: "toggleHistoryPin:").performClick(nil)
+        try require(store.pinnedIDs.isEmpty && clear.isEnabled, "Unpin did not restore the video to its date group")
         let open = try button(in: content, id: item.id, action: "pinItem:")
         open.performClick(nil)
         try require(openRequests == [videoURL] && pinned.isEmpty, "Video click did not use the player callback exclusively")

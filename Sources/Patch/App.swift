@@ -241,9 +241,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
             recentController = RecentContentWindowController(store: recentContent,
                 onCopy: { [weak self] in self?.clipboardMonitor.acknowledgeCopy() },
                 onEditImage: { [weak self] item in
-                    self?.pinRecentItem(item, anchor: NSEvent.mouseLocation, editingImage: true)
+                    self?.openRecentItem(item, anchor: NSEvent.mouseLocation, editingImage: true)
                 }) { [weak self] item in
-                self?.pinRecentItem(item, anchor: NSEvent.mouseLocation)
+                self?.openRecentItem(item, anchor: NSEvent.mouseLocation)
             }
         }
         recentController?.showWindow(nil)
@@ -255,15 +255,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
         let items = Array(recentContent.items.filter(\.isPinnable).prefix(preferences.pinRecentCount))
         // Open the latest record last, so it remains above the older staggered pins.
         for (index, item) in items.enumerated().reversed() {
-            pinRecentItem(item, anchor: anchor, batchIndex: index)
+            openRecentItem(item, anchor: anchor, batchIndex: index)
         }
     }
 
-    private func pinRecentItem(_ item: RecentContentStore.Item, anchor: NSPoint, batchIndex: Int = 0, editingImage: Bool = false) {
+    private func openRecentItem(_ item: RecentContentStore.Item, anchor: NSPoint, batchIndex: Int = 0, editingImage: Bool = false) {
         switch item.content {
         case .image(let data, _, let scale):
             guard let image = NSImage(data: data)?.cgImage(forProposedRect: nil, context: nil, hints: nil) else { return }
-            imageTools.pinImage(image, pixelScale: scale, recordsHistory: false, anchor: anchor, batchIndex: batchIndex, editing: editingImage)
+            if editingImage {
+                imageTools.annotateHistoryImage(image, pixelScale: scale, anchor: anchor)
+            } else {
+                imageTools.pinImage(image, pixelScale: scale, recordsHistory: false, anchor: anchor, batchIndex: batchIndex)
+            }
         case .text(let text):
             if let rich = item.richText { imageTools.pinText(rich, recordsHistory: false, anchor: anchor, batchIndex: batchIndex) }
             else { imageTools.pinText(text, recordsHistory: false, anchor: anchor, batchIndex: batchIndex) }
@@ -469,7 +473,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
     func applicationWillTerminate(_ notification: Notification) {
         statusControls?.remove()
         clipboardMonitor.setEnabled(false)
-        recentContent.clear()
+        recentContent.endSession()
         ImageToolsUI.onCompletedImage = nil; ImageToolsUI.onCompletedText = nil; ImageToolsUI.onCompletedRichText = nil
         recentController?.close()
         imageTools.closeAll()

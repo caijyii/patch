@@ -9,16 +9,38 @@ class CaptureService {
     private let permission: ScreenCapturePermission
     init(permission: ScreenCapturePermission? = nil) { self.permission = permission ?? ScreenCapturePermission() }
     var hasPermission: Bool { permission.isGranted }
+
+    func shareableContent() async throws -> SCShareableContent {
+        // Enumerating off-screen windows can take seconds on every scroll sample.
+        try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true)
+    }
+
     func capture(_ region: CaptureRegion, hidePins: Bool = true) async throws -> CGImage {
-        let content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true)
+        let content = try await shareableContent()
         guard let display = content.displays.first(where: { $0.displayID == region.displayID }) else {
             throw PatchError(message: "选中的显示器已断开，请重新框选。")
         }
-        let included = CaptureWindowPolicy.includedWindowIDs(hidePins: hidePins)
-        let ownWindows = content.windows.filter {
-            $0.owningApplication?.processID == ProcessInfo.processInfo.processIdentifier && !included.contains($0.windowID)
+        // The scroll outline and HUD can be composited before they appear in content.windows.
+        // Exclude the process so even newly ordered panels stay out of the first frame.
+        let pid = ProcessInfo.processInfo.processIdentifier
+        func patchApp(in snapshot: SCShareableContent) -> SCRunningApplication? {
+            snapshot.applications.first { $0.processID == pid }
+                ?? snapshot.windows.lazy.compactMap(\.owningApplication).first { $0.processID == pid }
         }
-        let filter = SCContentFilter(display: display, excludingWindows: ownWindows)
+        var local = content
+        var app = patchApp(in: local)
+        if app == nil && NSApp.windows.contains(where: { $0.isVisible }) {
+            // The display snapshot can predate our first visible panel. Refresh only
+            // our own process information, keeping the original display and its scale.
+            local = try await SCShareableContent.currentProcess
+            app = patchApp(in: local)
+        }
+        let included = CaptureWindowPolicy.includedWindowIDs(hidePins: hidePins)
+        let exceptions = local.windows.filter {
+            included.contains($0.windowID) && $0.owningApplication?.processID == pid
+        }
+        let filter = SCContentFilter(display: display, excludingApplications: app.map { [$0] } ?? [],
+                                     exceptingWindows: exceptions)
         let configuration = SCStreamConfiguration()
         configuration.sourceRect = region.sourceRect
         configuration.width = max(2, Int((region.rect.width * region.scale).rounded()))

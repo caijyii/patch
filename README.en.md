@@ -1,6 +1,6 @@
 # Patch
 
-[![Version: 0.1.6](https://img.shields.io/badge/Version-0.1.6-6B8E6E?style=flat)](https://github.com/caijyii/patch/releases/tag/v0.1.6)
+[![Version: 0.1.7](https://img.shields.io/badge/Version-0.1.7-6B8E6E?style=flat)](https://github.com/caijyii/patch/releases/tag/v0.1.7)
 [![Platform: macOS 15+](https://img.shields.io/badge/Platform-macOS%2015%2B-607D8B?style=flat)](docs/install.en.md)
 [![Architecture: Apple Silicon](https://img.shields.io/badge/Architecture-Apple%20Silicon-607D8B?style=flat)](docs/install.en.md)
 [![License: MIT](https://img.shields.io/badge/License-MIT-6B8E6E?style=flat)](LICENSE)
@@ -19,7 +19,7 @@
 - **Desktop pins**: Keep images or editable text on the desktop. Zoom images, hide pins, and restore them.
 - **Text recognition**: Recognize and copy Chinese and English text from screenshots.
 - **Subject capture**: Detect image subjects and export transparent PNGs.
-- **Clipboard history**: View, filter, and copy recent images, text, and video file references.
+- **Clipboard history**: View, filter, and copy recent images, text, and video file references. Pin up to 4 items at the top of history until you quit.
 - **Custom shortcuts**: Assign up to two shortcuts to each action.
 
 Content is processed locally, with no accounts, ads, or cloud uploads. The interface supports Simplified Chinese and English, with system, light, and dark appearance options.
@@ -30,7 +30,7 @@ Requires **macOS 15+ and Apple Silicon (M-series chips)**.
 
 ### Direct download
 
-Download the **DMG** (recommended) or ZIP from the [latest stable release, v0.1.6](https://github.com/caijyii/patch/releases/tag/v0.1.6). Open the DMG or extract the ZIP, then drag `Patch.app` into Applications. No developer tools are required. The `Source code` archives are for building Patch from source.
+Download the **DMG** (recommended) or ZIP from the [latest stable release, v0.1.7](https://github.com/caijyii/patch/releases/tag/v0.1.7). Open the DMG or extract the ZIP, then drag `Patch.app` into Applications. No developer tools are required. The `Source code` archives are for building Patch from source.
 
 ### Ask an agent to install
 

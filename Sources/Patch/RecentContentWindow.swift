@@ -6,7 +6,7 @@ import AppKit
 /// Formatting is shared by cards and accessibility labels and uses local calendar days.
 enum RecentContentPresentation {
     static var historyExplanation: String {
-        L("最多保留 100 条文字、20 张图片和 5 个视频。\n\n内容较大时，实际保留的数量可能会少一些。\n\n退出 Patch 后，记录会清空，视频原文件不会被删除。")
+        L("最多保留 30 条文字、20 张图片和 5 个视频。内容较大时，保留数量可能减少。\n\n最多置顶 4 条，计入各类上限。清空和自动清理都会保留置顶记录。\n\n退出 Patch 会清空所有记录，保留原视频。")
     }
     static func timeLabel(_ date: Date, now: Date = Date(), calendar: Calendar = .current) -> String {
         let elapsed = max(0, now.timeIntervalSince(date))
@@ -51,6 +51,51 @@ private final class RecentPanelView: NSView {
 }
 private final class RecentGridView: NSView { override var isFlipped: Bool { true } }
 
+/// Keep AppKit's single selection, keyboard navigation and accessibility for the four filters.
+private final class RecentTypeFilter: NSSegmentedControl {
+    private var segmentFrames: [CGRect] {
+        let rtl = userInterfaceLayoutDirection == .rightToLeft
+        var offset: CGFloat = 0
+        return (0..<segmentCount).map { index in
+            let width = width(forSegment: index)
+            let x = rtl ? bounds.maxX - offset - width : bounds.minX + offset
+            offset += width
+            return CGRect(x: x, y: bounds.minY, width: width, height: bounds.height)
+        }
+    }
+
+    func hint(at point: CGPoint) -> String? {
+        guard let index = segmentFrames.firstIndex(where: { $0.contains(point) }),
+              let title = label(forSegment: index) else { return nil }
+        return LF("筛选%@记录", title)
+    }
+
+    override func draw(_ dirtyRect: NSRect) {
+        let radius = SettingsControlSurface.cornerRadius
+        // AppKit highlights the entire control while tracking a single segment.
+        SettingsControlSurface.fill(in: effectiveAppearance, pressed: false).setFill()
+        NSBezierPath(roundedRect: bounds, xRadius: radius, yRadius: radius).fill()
+        for (index, frame) in segmentFrames.enumerated() {
+            let selected = isSelected(forSegment: index)
+            if selected {
+                // Give small white labels more contrast than the switch's checkmark needs.
+                let dark = effectiveAppearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
+                let accent = SettingsControlSurface.accent
+                (accent.blended(withFraction: dark ? 0.22 : 0.08, of: .black) ?? accent).setFill()
+                NSBezierPath(roundedRect: frame.insetBy(dx: 2, dy: 2), xRadius: radius - 2, yRadius: radius - 2).fill()
+            }
+            let title = (label(forSegment: index) ?? "") as NSString
+            let attributes: [NSAttributedString.Key: Any] = [
+                .font: NSFont.systemFont(ofSize: 13, weight: selected ? .semibold : .regular),
+                .foregroundColor: selected ? NSColor.white : NSColor.labelColor
+            ]
+            let size = title.size(withAttributes: attributes)
+            title.draw(at: CGPoint(x: frame.midX - size.width / 2, y: frame.midY - size.height / 2),
+                       withAttributes: attributes)
+        }
+    }
+}
+
 @MainActor
 private class RecentActionButton: ActionHintButton {
     override var hintScope: String { "history" }
@@ -58,8 +103,11 @@ private class RecentActionButton: ActionHintButton {
 
 private class RecentIconButton: RecentActionButton {
     override func draw(_ dirtyRect: NSRect) {
-        if isEnabled && (isPointerInside || isHighlighted) {
-            NSColor.labelColor.withAlphaComponent(isHighlighted ? 0.18 : 0.09).setFill()
+        let selected = state == .on
+        if isEnabled && (selected || isPointerInside || isHighlighted) {
+            let tint = selected ? SettingsControlSurface.accent : NSColor.labelColor
+            let feedback: CGFloat = isHighlighted ? 0.18 : (isPointerInside ? 0.09 : 0)
+            tint.withAlphaComponent((selected ? 0.14 : 0) + feedback).setFill()
             NSBezierPath(roundedRect: bounds, xRadius: 6, yRadius: 6).fill()
         }
         super.draw(dirtyRect)
@@ -81,7 +129,7 @@ final class RecentContentWindowController: NSWindowController, NSWindowDelegate 
     private let status = NSTextField(labelWithString: "")
     private let notice = NSTextField(wrappingLabelWithString: "")
     private let clear = RecentActionButton(title: L("清空"), target: nil, action: nil)
-    private let typeFilter = NSSegmentedControl(labels: [], trackingMode: .selectOne, target: nil, action: nil)
+    private let typeFilter = RecentTypeFilter(frame: .zero)
     private let info = RecentActionButton(image: NSImage(systemSymbolName: "info.circle", accessibilityDescription: nil)!, target: nil, action: nil)
     private var groups: [(label: NSTextField, cards: [RecentCardView])] = []
     private var empty: NSTextField?
@@ -112,6 +160,7 @@ final class RecentContentWindowController: NSWindowController, NSWindowDelegate 
         clear.target = self; clear.action = #selector(clearCurrentFilter); clear.bezelStyle = .rounded
         clear.identifier = NSUserInterfaceItemIdentifier("history.clear")
         typeFilter.segmentCount = 4; typeFilter.selectedSegment = 0
+        typeFilter.trackingMode = .selectOne
         typeFilter.segmentStyle = .rounded
         typeFilter.identifier = NSUserInterfaceItemIdentifier("history.filter")
         typeFilter.target = self; typeFilter.action = #selector(filterChanged)
@@ -145,35 +194,31 @@ final class RecentContentWindowController: NSWindowController, NSWindowDelegate 
         let position = scroll.contentView.bounds.origin
         grid.subviews.forEach { $0.removeFromSuperview() }; groups.removeAll(); empty = nil
         let filtered = store.items.filter(selectedFilter.includes)
-        clear.isEnabled = !filtered.isEmpty
+        let pinned = store.pinnedIDs.compactMap { id in filtered.first { $0.id == id } }
+        let regular = filtered.filter { !store.isPinned($0.id) }
+        clear.isEnabled = !regular.isEmpty
         clear.title = L("清空")
         let clearDescription: String
         switch selectedFilter {
-        case .all: clearDescription = L("清空全部记录")
-        case .images: clearDescription = L("清空图片记录")
-        case .text: clearDescription = L("清空文本记录")
-        case .videos: clearDescription = L("清空视频记录")
+        case .all: clearDescription = L("清空所有分类的记录，保留置顶记录")
+        case .images: clearDescription = L("清空图片记录，保留置顶记录")
+        case .text: clearDescription = L("清空文本记录，保留置顶记录")
+        case .videos: clearDescription = L("清空视频记录，保留置顶记录")
         }
         clear.toolTip = clearDescription; clear.setAccessibilityLabel(clearDescription)
         if let window { PatchWindowTitle.apply(to: window, title: L("Patch · 剪贴记录")) }
         status.stringValue = AppLocalization.isEnglish && filtered.count == 1
             ? L("共 1 条") : LF("共 %d 条", filtered.count)
-        for (index, title) in [L("全部"), L("图片"), L("文本"), L("视频")].enumerated() {
-            typeFilter.setLabel(title, forSegment: index)
-            typeFilter.setWidth(max(52, ceil((title as NSString).size(withAttributes: [.font: NSFont.systemFont(ofSize: NSFont.systemFontSize)]).width) + 28), forSegment: index)
-        }
-        typeFilter.setAccessibilityLabel(L("内容类型"))
-        typeFilter.setPatchHoverHint(L("筛选剪贴记录")) { [weak typeFilter] point in
-            guard let control = typeFilter, control.bounds.contains(point) else { return nil }
-            // This control uses explicit segment widths and is laid out at its fitting width.
-            let offset = control.userInterfaceLayoutDirection == .rightToLeft
-                ? control.bounds.maxX - point.x : point.x - control.bounds.minX
-            var edge: CGFloat = 0
-            for index in 0..<control.segmentCount {
-                edge += control.width(forSegment: index)
-                if offset < edge, let title = control.label(forSegment: index) { return LF("筛选%@记录", title) }
+        let titles = [L("全部"), L("图片"), L("文本"), L("视频")]
+        if titles.indices.contains(where: { typeFilter.label(forSegment: $0) != titles[$0] }) {
+            for (index, title) in titles.enumerated() {
+                typeFilter.setLabel(title, forSegment: index)
+                typeFilter.setWidth(max(52, ceil((title as NSString).size(withAttributes: [.font: NSFont.systemFont(ofSize: NSFont.systemFontSize)]).width) + 28), forSegment: index)
             }
-            return nil
+            typeFilter.setAccessibilityLabel(L("内容类型"))
+            typeFilter.setPatchHoverHint(L("筛选剪贴记录")) { [weak typeFilter] point in
+                typeFilter?.hint(at: point)
+            }
         }
         let explanation = RecentContentPresentation.historyExplanation
         info.toolTip = explanation
@@ -182,16 +227,15 @@ final class RecentContentWindowController: NSWindowController, NSWindowDelegate 
         let current = now()
         let calendar = Calendar.current
         displayedDay = calendar.startOfDay(for: current)
-        let days = Dictionary(grouping: filtered) { calendar.startOfDay(for: $0.date) }
-        for day in days.keys.sorted(by: >) {
-            let items = days[day]!
-            let label = NSTextField(labelWithString: RecentContentPresentation.groupTitle(day, now: current, calendar: calendar))
+        func addGroup(_ items: [RecentContentStore.Item], title: String, key: String, isPinned: Bool) {
+            let label = NSTextField(labelWithString: title)
             label.font = .systemFont(ofSize: 12, weight: .medium); label.textColor = .secondaryLabelColor
-            label.identifier = NSUserInterfaceItemIdentifier("history.group.\(Int(day.timeIntervalSince1970))")
+            label.identifier = NSUserInterfaceItemIdentifier("history.group.\(key)")
             grid.addSubview(label)
             let cards = items.map { item in
-                let card = RecentCardView(item: item, now: current)
+                let card = RecentCardView(item: item, now: current, isPinned: isPinned)
                 card.pin.target = self; card.pin.action = #selector(pinItem(_:))
+                card.historyPin.target = self; card.historyPin.action = #selector(toggleHistoryPin(_:))
                 card.remove.target = self; card.remove.action = #selector(removeItem(_:))
                 card.edit?.target = self; card.edit?.action = #selector(editImage(_:))
                 card.copy.target = self; card.copy.action = #selector(copyItem(_:))
@@ -199,6 +243,12 @@ final class RecentContentWindowController: NSWindowController, NSWindowDelegate 
                 return card
             }
             groups.append((label, cards))
+        }
+        if !pinned.isEmpty { addGroup(pinned, title: L("已置顶"), key: "pinned", isPinned: true) }
+        let days = Dictionary(grouping: regular) { calendar.startOfDay(for: $0.date) }
+        for day in days.keys.sorted(by: >) {
+            addGroup(days[day]!, title: RecentContentPresentation.groupTitle(day, now: current, calendar: calendar),
+                     key: String(Int(day.timeIntervalSince1970)), isPinned: false)
         }
         if filtered.isEmpty {
             let label = NSTextField(wrappingLabelWithString: store.items.isEmpty
@@ -248,7 +298,7 @@ final class RecentContentWindowController: NSWindowController, NSWindowDelegate 
         // Keep the complete type/time caption beside the card actions; narrow windows
         // use fewer columns instead of truncating the timestamp.
         let minimumCardWidth = max(238, groups.flatMap(\.cards).map {
-            ceil($0.metadata.intrinsicContentSize.width) + ($0.edit == nil ? 88 : 120)
+            ceil($0.metadata.intrinsicContentSize.width) + ($0.edit == nil ? 120 : 152)
         }.max() ?? 0)
         let columns = max(1, min(3, Int((usableWidth + gap) / (minimumCardWidth + gap))))
         let cardWidth = floor((usableWidth - CGFloat(columns - 1) * gap) / CGFloat(columns))
@@ -277,8 +327,16 @@ final class RecentContentWindowController: NSWindowController, NSWindowDelegate 
     @objc private func scrollerStyleChanged() { content.needsLayout = true }
     @objc private func calendarContextChanged() { if window?.isVisible == true { reload() } }
     @objc private func clearCurrentFilter() {
-        guard store.items.contains(where: selectedFilter.includes) else { return }
+        guard clear.isEnabled else { return }
         store.clear(selectedFilter)
+    }
+    @objc private func toggleHistoryPin(_ sender: NSButton) {
+        guard let value = sender.identifier?.rawValue, let id = UUID(uuidString: value) else { return }
+        store.toggleHistoryPin(id)
+        if store.isPinned(id) {
+            scroll.contentView.scroll(to: .zero)
+            scroll.reflectScrolledClipView(scroll.contentView)
+        }
     }
     @objc private func showInfo() {
         let click = NSApp.currentEvent.flatMap { event -> NSPoint? in
@@ -380,19 +438,29 @@ private final class RecentMetadataLabel: NSTextField {
 
 private final class RecentCardView: NSView {
     let pin: RecentItemButton
+    let historyPin: RecentIconButton
     private(set) var edit: RecentActionButton?
     let remove: NSButton
     let copy: RecentCopyButton
     let metadata: RecentMetadataLabel
     override var isFlipped: Bool { true }
-    init(item: RecentContentStore.Item, now: Date) {
+    init(item: RecentContentStore.Item, now: Date, isPinned: Bool) {
         pin = RecentItemButton(item: item, now: now)
+        historyPin = RecentIconButton(image: NSImage(systemSymbolName: "arrow.up.to.line", accessibilityDescription: nil)!,
+                                      target: nil, action: nil)
         metadata = RecentMetadataLabel(labelWithString: pin.caption)
         copy = RecentCopyButton(item: item)
         remove = RecentIconButton(image: NSImage(systemSymbolName: "trash", accessibilityDescription: L("删除这条记录"))!, target: nil, action: nil)
         super.init(frame: .zero)
         identifier = NSUserInterfaceItemIdentifier("history.card.\(item.id.uuidString)")
         pin.identifier = NSUserInterfaceItemIdentifier(item.id.uuidString)
+        historyPin.identifier = pin.identifier
+        historyPin.isBordered = false
+        historyPin.state = isPinned ? .on : .off
+        historyPin.contentTintColor = isPinned ? SettingsControlSurface.accent : .secondaryLabelColor
+        historyPin.toolTip = isPinned ? L("取消置顶") : L("置顶")
+        historyPin.setAccessibilityLabel(isPinned ? LF("取消置顶%@：%@", item.kindTitle, item.title)
+                                                   : LF("置顶%@：%@", item.kindTitle, item.title))
         remove.identifier = pin.identifier
         copy.identifier = pin.identifier
         metadata.identifier = NSUserInterfaceItemIdentifier("history.metadata.\(item.id.uuidString)")
@@ -401,14 +469,14 @@ private final class RecentCardView: NSView {
         metadata.setAccessibilityElement(false)
         remove.isBordered = false; remove.contentTintColor = .secondaryLabelColor
         remove.toolTip = L("删除这条记录"); remove.setAccessibilityLabel(LF("删除%@：%@", item.kindTitle, item.title))
-        addSubview(pin); addSubview(metadata); addSubview(copy); addSubview(remove)
+        addSubview(pin); addSubview(metadata); addSubview(historyPin); addSubview(copy); addSubview(remove)
         if case .image = item.content {
-            let button = RecentIconButton(image: NSImage(systemSymbolName: "pencil", accessibilityDescription: nil)!,
+            let button = RecentIconButton(image: NSImage(systemSymbolName: SelectionButton.annotationSymbol, accessibilityDescription: L("标注"))!,
                                           target: nil, action: nil)
             button.identifier = pin.identifier
             button.isBordered = false; button.contentTintColor = .secondaryLabelColor
-            button.toolTip = L("编辑图片")
-            button.setAccessibilityLabel(LF("编辑图片：%@", item.title))
+            button.toolTip = L("标注")
+            button.setAccessibilityLabel(LF("标注图片：%@", item.title))
             edit = button
             addSubview(button)
         }
@@ -419,8 +487,8 @@ private final class RecentCardView: NSView {
         remove.frame = CGRect(x: bounds.width - 36, y: bounds.height - 36, width: 28, height: 28)
         copy.frame = remove.frame.offsetBy(dx: -32, dy: 0)
         edit?.frame = copy.frame.offsetBy(dx: -32, dy: 0)
-        let actionsStart = edit?.frame.minX ?? copy.frame.minX
-        metadata.frame = CGRect(x: 12, y: copy.frame.midY - 9, width: max(0, actionsStart - 20), height: 18)
+        historyPin.frame = (edit?.frame ?? copy.frame).offsetBy(dx: -32, dy: 0)
+        metadata.frame = CGRect(x: 12, y: copy.frame.midY - 9, width: max(0, historyPin.frame.minX - 20), height: 18)
     }
     func refreshTime(_ now: Date) {
         pin.refreshTime(now)
@@ -466,7 +534,6 @@ private final class RecentItemButtonCell: NSButtonCell {
 private final class RecentItemButton: RecentActionButton {
     private let item: RecentContentStore.Item
     private var time: String
-    private var hovered = false
     var caption: String { "\(item.kindTitle) · \(time)" }
     override var isFlipped: Bool { true }
     init(item: RecentContentStore.Item, now: Date) {
@@ -486,18 +553,20 @@ private final class RecentItemButton: RecentActionButton {
         setAccessibilityLabel(LF(item.isPinnable ? "贴出%@，%@：%@" : "打开%@，%@：%@", item.kindTitle, time, item.title))
         toolTip = L(item.isPinnable ? "贴出这条记录" : "打开视频")
     }
-    override func mouseEntered(with event: NSEvent) { super.mouseEntered(with: event); hovered = true; needsDisplay = true }
-    override func mouseExited(with event: NSEvent) { super.mouseExited(with: event); hovered = false; needsDisplay = true }
     override func viewDidChangeEffectiveAppearance() { super.viewDidChangeEffectiveAppearance(); needsDisplay = true }
     override var focusRingMaskBounds: NSRect { bounds.insetBy(dx: 2, dy: 2) }
     override func drawFocusRingMask() { NSBezierPath(roundedRect: focusRingMaskBounds, xRadius: 10, yRadius: 10).fill() }
     override func draw(_ dirtyRect: NSRect) {
         let shape = NSBezierPath(roundedRect: bounds.insetBy(dx: 2, dy: 2), xRadius: 10, yRadius: 10)
         NSColor.controlBackgroundColor.setFill(); shape.fill()
-        if isHighlighted || hovered {
-            NSColor.labelColor.withAlphaComponent(isHighlighted ? 0.10 : 0.035).setFill(); shape.fill()
+        if isPointerInside || isHighlighted {
+            let accent = SettingsControlSurface.accent
+            accent.withAlphaComponent(isHighlighted ? 0.12 : 0.055).setFill(); shape.fill()
+            accent.withAlphaComponent(isHighlighted ? 1 : 0.84).setStroke()
+        } else {
+            NSColor.separatorColor.withAlphaComponent(0.18).setStroke()
         }
-        NSColor.separatorColor.withAlphaComponent(hovered ? 0.8 : 0.4).setStroke(); shape.lineWidth = 1; shape.stroke()
+        shape.lineWidth = 1; shape.stroke()
         let preview = CGRect(x: 12, y: 12, width: bounds.width - 24,
                              height: bounds.height - (item.isPinnable ? 56 : 76))
         NSGraphicsContext.saveGraphicsState()

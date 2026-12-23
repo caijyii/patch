@@ -14,7 +14,9 @@
 
 首次打包先运行 `bash scripts/setup-dmg-tools.sh`，在项目 `.build/dmg-tools` 内安装固定版本的构建依赖（dmgbuild、ds-store、mac-alias）；这些依赖不会进入应用包或全局 Python。
 
-运行 `bash scripts/package-release.sh v0.1.6`，从干净 Git 工作区构建 Apple Silicon 沙盒安装包，输出至 `dist/v0.1.6/`。已有输出目录时拒绝覆盖。
+运行 `bash scripts/package-release.sh v0.1.7`，从干净 Git 工作区构建 Apple Silicon 沙盒安装包，输出至 `dist/v0.1.7/`。已有输出目录时拒绝覆盖。
+
+Release 构建沿用 Swift 的 `-O` 优化，启用整模块优化和链接时未使用代码清理。签名前从应用副本移除本地符号，未精简的二进制文件保留在 `.build/release/`。应用只携带贴纸清单引用的 PDF、来源记录和许可，SVG 源文件保留在仓库。打包时检查贴纸文件清单和可执行文件中的本机用户路径。
 
 发布附件包括 `Patch-…-macOS-arm64.dmg`、`Patch-…-macOS-arm64.zip`、`INSTALL.md`、`INSTALL.en.md`、`release-manifest.json` 和 `SHA256SUMS.txt`。清单记录源码提交、架构、版本和签名状态；不包含本地日志或验收素材。应用使用源码既有标识 `dev.screenleaf.app`，与本机 Sandbox / Development 包分开，但不应同时运行。
 

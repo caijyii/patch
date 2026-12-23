@@ -12,12 +12,12 @@ Swift 模块与源码目录统一为 `Patch`（`Sources/Patch`），测试模块
 - `bash scripts/verify-workflow.sh --home-capture` 从主界面按钮启动合成截图，检查自动隐藏、当前桌面、框选键盘焦点和 Esc 后的页面恢复。
 - `bash scripts/test.sh` 检查坐标、拼接、录屏文件保存和权限流程模型。
 - `bash scripts/verify-selection.sh` 检查四边整段命中、四角优先、最小尺寸和坐标裁切；`bash scripts/verify-selection-ui.sh` 使用合成图像及应用内鼠标事件检查四类选框的整边拖动、缩放光标、标注与工具栏命中，以及陈旧系统窗口列表中已隐藏页面的过滤，不采集桌面或注入系统输入。
-- `bash scripts/verify-scroll-fixed.sh` 用合成图像检查完整选区的真实像素硬接缝、固定元素重复、双向回访和内存上限；`bash scripts/verify-scroll-ui.sh` 检查原选区框线稳定、匹配失败后继续采样、已有结果可完成或标注，以及重选取消的会话隔离。`bash scripts/verify-selection-ui.sh --scroll-only` 验证长截图默认窗口识别、直接拖动框选、普通截图转长截图及选择器取消回调。这些检查不截取用户桌面或发送滚轮事件；两个 UI 脚本均支持 `--build-only`。
+- `bash scripts/verify-scroll-fixed.sh` 用合成图像检查完整选区的真实像素硬接缝、固定元素重复、双向回访和内存上限。`bash scripts/verify-scroll-ui.sh` 检查原选区框线稳定、面板拖动与双击复位、拖动后切回手动并保留拼接结果、匹配失败后继续采样、已有结果可完成或标注，以及重选取消的会话隔离。`bash scripts/verify-selection-ui.sh --scroll-only` 验证长截图默认窗口识别、直接拖动框选、普通截图转长截图及选择器取消回调。这些检查不截取用户桌面或发送滚轮事件，两个 UI 脚本均支持 `--build-only`。
 - `bash scripts/verify-preferences.sh --model-only` 检查内存存储和虚拟热键后端；不注册真实系统快捷键。
 - `bash scripts/verify-multi-shortcut-ui.sh` 检查双快捷键的单行布局、编辑操作和屏幕像素对齐，使用内存设置与虚拟热键；加 `--build-only` 可只编译。
 - `bash scripts/verify-recent-content.sh` 用独立命名剪贴板、合成图片和内存偏好检查历史、自动收录、外观与界面，以及操作按钮悬浮气泡的显示、取消和关闭；不读取或修改系统通用剪贴板。`--text-actions` 单独检查文字卡片的贴出／复制／删除、富文本与纯文本复制、中英深浅外观及窄窗口布局，并确认直接粘贴按钮、目标定位与授权提醒已移除；不读取外部输入框或发送跨应用按键。
-- `bash scripts/verify-recent-content.sh --image-actions` 模拟点击图片卡片两侧的棋盘格、图内透明与不透明位置、底部时间文字，并逐个验证编辑、复制、删除按钮的悬浮底色、移出复原，以及提示出现后的首次单击。
-- `bash scripts/verify-recent-quotas.sh` 验证文字、图片和视频的独立容量，以及合成视频的文件引用、缩略图、去重、清空竞态和失效处理。输出的合成视频可传给 `bash scripts/verify-history-video-ui.sh <合成视频路径>`，检查视频过滤、复制、播放器失败和原文件失效提示；使用独立命名剪贴板与注入的播放器，不启动真实播放器。
+- `bash scripts/verify-recent-content.sh --image-actions` 模拟点击图片卡片两侧的棋盘格、图内透明与不透明位置、底部时间文字，并逐个验证置顶、标注、复制、删除按钮的悬浮底色、移出复原，以及提示出现后的首次单击。
+- `bash scripts/verify-recent-quotas.sh` 验证文字、图片和视频的独立容量、跨分类置顶上限、淘汰保护、清空保留与退出释放，以及合成视频的文件引用、缩略图、去重、清空竞态和失效处理。输出的合成视频可传给 `bash scripts/verify-history-video-ui.sh <合成视频路径>`，检查视频过滤、复制、播放器失败和原文件失效提示；使用独立命名剪贴板与注入的播放器，不启动真实播放器。
 - `bash scripts/verify-permissions.sh` 检查只读权限状态和授权提示顺序；`bash scripts/verify-workflow.sh` 检查中英菜单、按钮/快捷键授权入口与混合批量贴图。均不请求真实权限或读取通用剪贴板。
 - `bash scripts/verify-home-options.sh` 检查同窗口设置、授权按钮、中英布局以及透明度与深浅色对照。
 - `bash scripts/verify-stickers.sh` 检查图案顺序、拖排、持久化与工具栏同步；`bash scripts/verify-stickers-drag.sh` 在合成截图选区的真实贴纸弹窗中验证应用内按下、拖动、释放及取消事件链，不注入系统鼠标事件。`bash scripts/verify-recording-segments.sh` 使用合成音视频检查暂停后的片段衔接，`bash scripts/verify-recording-lifecycle.sh` 检查倒计时取消、暂停和控制窗状态，不采集桌面。
@@ -50,7 +50,7 @@ Swift 模块与源码目录统一为 `Patch`（`Sources/Patch`），测试模块
 
 `bash scripts/verify-scroll-budget.sh --verify` 用合成的 2400 像素宽 Retina 场景对比 128／256／512 MiB 预算，并验证窄图达到 60,000 像素高度。逐像素检查拼接及 PNG 编码解码往返，记录测试进程在拼接和导出阶段的累计常驻内存峰值；这些数字不代表整个应用含 OCR、标注、历史记录的总峰值。支持 `--build-only`。
 
-`bash scripts/verify-images.sh --annotation-styles` 使用合成内容及独立命名剪贴板检查标注默认样式与主动选中编辑、文字贴图字号、粗斜体及撤销、图文贴图粘贴目标变化、缺少权限时的回退、图文编辑完成自动复制、富文本贴图往返和旧偏好兼容；不读写系统通用剪贴板。
+`bash scripts/verify-images.sh --annotation-styles` 使用合成内容及独立命名剪贴板检查标注默认样式与主动选中编辑、文字贴图字号、粗斜体及撤销、图文贴图粘贴目标变化、缺少权限时的回退、图文编辑完成自动复制、富文本贴图往返和旧偏好兼容。剪贴记录标注检查取消不贴出、单独复制保留画板、复制失败可重试，以及完成后只贴出一张标注结果。测试不读写系统通用剪贴板。
 
 `bash scripts/verify-recent-content.sh --rich-text` 用合成富文本与独立剪贴板验证样式变化新增记录、相同样式去重、历史卡片预览、复制与再次贴出的样式保留，并检查原有容量和剪贴板流程。
 

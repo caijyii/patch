@@ -120,7 +120,11 @@ private struct ScrollUIVerification {
             fflush(stdout)
         }
         await run("negative-origin display keeps the compact HUD within its screen") { try verifyGeometry() }
+        await run("scroll outline appears immediately on each connected display") { try verifyDisplayOutlines() }
         await run("HUD icon actions retain accessible names, hints and actual view hit tests") { try verifyToolbar() }
+        await run("dragging the HUD preserves the capture, stops automatic scrolling and supports reset") {
+            try await verifyHUDGrip()
+        }
         await run("live outside-selection shade leaves the selected pixels clear") { try verifyMask() }
         await run("HUD is nonactivating and transparent outline does not block the target") { try verifyInputPassThrough() }
         await run("mode and pause display changes preserve seeded pixels and revisits are not stationary") { try await verifyStateAndSeed() }
@@ -179,6 +183,26 @@ private struct ScrollUIVerification {
         return button
     }
 
+    @MainActor private static func verifyDisplayOutlines() throws {
+        guard !NSScreen.screens.isEmpty else { throw ScrollUIUnavailable(description: "No connected displays") }
+        for screen in NSScreen.screens {
+            guard let id = screen.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber else {
+                throw ScrollUIFailure(description: "Missing display ID")
+            }
+            let rect = screen.frame.insetBy(dx: 96, dy: 108)
+            let region = CaptureRegion(rect: rect, displayID: id.uint32Value, screenFrame: screen.frame,
+                                       scale: screen.backingScaleFactor, targetPID: nil)
+            let coordinator = fixture(region)
+            defer { coordinator.cancel() }
+            guard let outline = coordinator.verificationOutline, let mask = coordinator.verificationMask else {
+                throw ScrollUIFailure(description: "Missing outline on display \(id)")
+            }
+            try require(outline.isVisible && outline.frame == screen.frame
+                        && outline.convertToScreen(mask.convert(mask.selection, to: nil)) == rect,
+                        "The first outline on display \(id) does not cover the confirmed rectangle")
+        }
+    }
+
     @MainActor private static func verifyGeometry() throws {
         let region = syntheticRegion()
         let coordinator = fixture(region)
@@ -197,6 +221,86 @@ private struct ScrollUIVerification {
         try button("预览", in: coordinator).performClick(nil)
         try require(coordinator.verificationPreviewVisible && !panel.frame.contains(CGPoint(x: region.rect.midX, y: region.rect.midY)),
                     "Expanded preview blocks the scroll anchor")
+    }
+
+    @MainActor private static func verifyHUDGrip() async throws {
+        let region = syntheticRegion()
+        let coordinator = fixture(region, onReselect: { _, _ in })
+        defer { coordinator.cancel() }
+        guard let panel = coordinator.verificationPanel, let hud = coordinator.verificationHUD,
+              let grip = coordinator.verificationToolbar.rows.first?.first as? SelectionToolbarGrip else {
+            throw ScrollUIFailure(description: "Missing leading scroll HUD grip")
+        }
+        func topLeft() -> CGPoint { CGPoint(x: panel.frame.minX, y: panel.frame.maxY) }
+        func gripCenter() -> CGPoint {
+            panel.convertPoint(toScreen: grip.convert(CGPoint(x: grip.bounds.midX, y: grip.bounds.midY), to: nil))
+        }
+        func mouse(_ type: NSEvent.EventType, _ screenPoint: CGPoint, count: Int = 1) -> NSEvent {
+            NSEvent.mouseEvent(with: type, location: panel.convertPoint(fromScreen: screenPoint),
+                modifierFlags: [], timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: panel.windowNumber,
+                context: nil, eventNumber: 0, clickCount: count, pressure: 1)!
+        }
+        func drag(to target: CGPoint, expectClamping: Bool = false) throws {
+            let start = gripCenter()
+            let offset = CGPoint(x: start.x - topLeft().x, y: start.y - topLeft().y)
+            let end = CGPoint(x: target.x + offset.x, y: target.y + offset.y)
+            try require(hud.hitTest(panel.convertPoint(fromScreen: start)) === grip,
+                        "The toolbar or preview intercepted the move handle")
+            grip.mouseDown(with: mouse(.leftMouseDown, start))
+            grip.mouseDragged(with: mouse(.leftMouseDragged, CGPoint(x: (start.x + end.x) / 2, y: (start.y + end.y) / 2)))
+            try require(coordinator.verificationManual, "Automatic scrolling continued during the drag")
+            grip.mouseDragged(with: mouse(.leftMouseDragged, end))
+            if !expectClamping {
+                try require(hypot(gripCenter().x - end.x, gripCenter().y - end.y) <= 1,
+                            "The grip moved away from the pointer before release")
+            }
+            grip.mouseUp(with: mouse(.leftMouseUp, end))
+        }
+        func reset() {
+            let point = gripCenter()
+            grip.mouseDown(with: mouse(.leftMouseDown, point, count: 2))
+            grip.mouseUp(with: mouse(.leftMouseUp, point, count: 2))
+        }
+        try require(grip.patchHoverHint?.contains("双击") == true && grip.accessibilityLabel() == L("移动工具栏"),
+                    "The HUD grip does not explain its actions")
+        coordinator.verificationSetRunning()
+        await coordinator.verificationAccept(image(top: 0))
+        await coordinator.verificationAccept(image(top: 27))
+        let automaticFrame = panel.frame
+        let pixels = try await coordinator.verificationImage().map { try ImageToolsUI.png($0) }
+        let height = coordinator.verificationHeight
+        let operation = coordinator.verificationRun
+        coordinator.verificationSetRunning(automatic: .down)
+        let target = CGPoint(x: -800, y: 900)
+        try drag(to: target)
+        try require(topLeft() == target && !panel.isKeyWindow && !panel.canBecomeKey,
+                    "HUD drifted during the drag or activated its window: \(panel.frame)")
+        try require(coordinator.verificationManual && coordinator.verificationCaptureActive(operation)
+                    && !buttons(coordinator).contains(where: { $0.title == "暂停自动" }),
+                    "Dragging failed to return the current run to manual sampling")
+        let retained = try await coordinator.verificationImage().map { try ImageToolsUI.png($0) }
+        try require(pixels != nil && pixels == retained && coordinator.verificationSourceRegion?.rect == region.rect,
+                    "Dragging changed stitched pixels or the selection")
+        for expanded in [false, true] {
+            try button("预览", in: coordinator).performClick(nil)
+            try require(topLeft() == target && coordinator.verificationPreviewVisible == expanded,
+                        "Toggling the preview displaced the toolbar")
+        }
+        await coordinator.verificationAccept(image(top: 54))
+        try require(topLeft() == target && coordinator.verificationHeight > height,
+                    "A new frame displaced the HUD or failed to append")
+        reset()
+        try require(panel.frame == automaticFrame, "Double-click failed to restore automatic positioning")
+        try drag(to: CGPoint(x: -2200, y: 1400), expectClamping: true)
+        try require(region.screenFrame.contains(panel.frame) && topLeft() == CGPoint(x: -1440, y: 1000),
+                    "Dragging escaped the source display")
+        let anchor = coordinator.verificationAnchor ?? CGPoint(x: region.rect.midX, y: region.rect.midY)
+        try drag(to: CGPoint(x: anchor.x - 30, y: anchor.y + 60))
+        try require(!panel.frame.contains(anchor) && region.screenFrame.contains(panel.frame)
+                    && abs(panel.frame.minX - anchor.x) <= 10,
+                    "Dropping over the scroll target failed to move aside locally: \(panel.frame)")
+        coordinator.verificationPresent(region)
+        try require(coordinator.verificationPanel?.frame == automaticFrame, "The new session retained a manual HUD position")
     }
 
     @MainActor private static func verifyToolbar() throws {
@@ -278,6 +382,11 @@ private struct ScrollUIVerification {
         RunLoop.current.run(until: Date().addingTimeInterval(0.15))
         guard let panel = coordinator.verificationPanel, let outline = coordinator.verificationOutline else {
             throw ScrollUIFailure(description: "Missing HUD windows")
+        }
+        for hidePins in [true, false] {
+            let included = CaptureWindowPolicy.includedWindowIDs(hidePins: hidePins)
+            try require(!included.contains(CGWindowID(outline.windowNumber)) && !included.contains(CGWindowID(panel.windowNumber)),
+                        "Scroll outline or HUD was allowed into the captured pixels")
         }
         // Isolate only the synthetic windows from any unrelated floating windows on the desktop.
         outline.level = target.level
@@ -628,7 +737,9 @@ private struct ScrollUIVerification {
         try require(restored.width == source.width && restored.height == source.height, "Undoing the last outside mark did not restore original size")
         try stroke(.mosaic, from: CGPoint(x: -32, y: -26), to: CGPoint(x: 20, y: 20))
         try require(canvas.annotations.count == 1 && canvas.annotations[0].mosaic != nil, "Mosaic crossing the image edge failed")
-        _ = try canvas.renderedImage()
+        let mosaic = try canvas.renderedImage()
+        try require(mosaic.width == source.width + 44 && mosaic.height == source.height + 38,
+                    "Zoomed long screenshot must leave 12 image pixels beyond the top and left mosaic edges")
         let tallContext = CGContext(data: nil, width: 160, height: 1800, bitsPerComponent: 8, bytesPerRow: 0,
             space: CGColorSpaceCreateDeviceRGB(), bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue)!
         tallContext.setFillColor(NSColor.systemBlue.cgColor)
@@ -655,6 +766,12 @@ private struct ScrollUIVerification {
         let editor = InlineAnnotationView(image: source, completionHint: "完成长截图，复制并关闭", showsCopyAction: false,
                                           cancellationHint: "取消长截图并关闭")
         let maximum = CGSize(width: 1400, height: 800)
+        let secondary = CGRect(x: -1520, y: 108, width: maximum.width, height: maximum.height)
+        for scale: CGFloat in [1, 2] {
+            let frame = editor.initialWindowFrame(in: secondary, backingScaleFactor: scale)
+            try require(secondary.contains(frame) && abs(frame.midX - secondary.midX) < 1
+                        && abs(frame.midY - secondary.midY) < 1, "Annotation window missed the center of the secondary display")
+        }
         let size = editor.preferredWindowSize(maximum: maximum)
         let window = NSWindow(contentRect: CGRect(origin: .zero, size: size), styleMask: .borderless, backing: .buffered, defer: false)
         window.isReleasedWhenClosed = false
@@ -664,8 +781,21 @@ private struct ScrollUIVerification {
         guard let toolbar = editor.subviews.compactMap({ $0 as? SelectionToolbar }).first else {
             throw ScrollUIFailure(description: "Missing annotation toolbar")
         }
-        try require(abs(size.width - toolbar.frame.width - 16) < 1, "Annotation window is wider than its toolbar")
+        // AppKit rounds fractional intrinsic widths when creating the window.
+        try require(size.width < maximum.width && abs(size.width - editor.bounds.width) < 1
+                    && toolbar.frame.width == editor.bounds.width && toolbar.frame.maxY == editor.bounds.maxY,
+                    "Expected an edge-to-edge header at natural size \(size), got \(toolbar.frame) in \(editor.bounds)")
         let actions = toolbar.rows.flatMap { $0 }.compactMap { $0 as? NSButton }
+        guard let handle = toolbar.rows.flatMap({ $0 }).first(where: { $0.patchHoverHint == L("拖动移动标注窗口") }) else {
+            throw ScrollUIFailure(description: "Long screenshot annotation is missing its move handle")
+        }
+        window.setContentSize(maximum)
+        editor.layoutSubtreeIfNeeded()
+        let blank = CGPoint(x: editor.bounds.maxX - 24, y: toolbar.frame.minY + 16)
+        try require(toolbar.frame.width == maximum.width && editor.hitTest(blank) === handle,
+                    "Expanded header must provide draggable space across the long screenshot window")
+        window.setContentSize(size)
+        editor.layoutSubtreeIfNeeded()
         try require(!actions.contains { $0.title == "复制" }, "Long screenshot annotation retains redundant copy button")
         try require(actions.filter { ["取消", "完成"].contains($0.title) }.map(\.title) == ["取消", "完成"], "Annotation action order changed")
         editor.setZoom(0.5)
@@ -720,10 +850,16 @@ private struct ScrollUIVerification {
                     "Long screenshot resize changed zoom or export pixels")
         var errors = 0
         editor.onError = { _ in errors += 1 }
-        guard let finish = editor.subviews.compactMap({ $0 as? SelectionToolbar }).flatMap({ $0.rows.flatMap { $0 } })
-            .compactMap({ $0 as? SelectionButton }).first(where: { $0.title == "完成" }) else {
-            throw ScrollUIFailure(description: "Missing annotation completion button")
+        guard let main = editor.subviews.compactMap({ $0 as? SelectionToolbar }).first?.rows.first,
+              let handle = main.first, handle.patchHoverHint == L("拖动移动标注窗口"),
+              let finish = main.last as? SelectionButton, finish.title == "完成" else {
+            throw ScrollUIFailure(description: "Scroll annotation must start with move and end with completion")
         }
+        let export = main.compactMap { $0 as? SelectionButton }.filter { ["贴图", "提取文字", "保存 PNG"].contains($0.title) }
+        try require(handle.frame.minX == 8 && handle.frame.midY == finish.frame.midY
+                    && export.map(\.title) == ["贴图", "提取文字", "保存 PNG"]
+                    && Set(export.map { $0.frame.midY }).count == 1,
+                    "Resizing displaced the scroll annotation handle or split its export group")
         finish.performClick(nil)
         try require(finish.state == .off, "Failed annotation copying retained selected state")
         try require(attempts == 1 && errors == 1 && coordinator.isActive && coordinator.verificationEditor === editor,
@@ -887,9 +1023,15 @@ private struct ScrollUIVerification {
                     "Missing display permits capture or prevents completing retained content")
         annotate.performClick(nil)
         await coordinator.verificationWaitForCompletion()
-        try require(coordinator.verificationEditor != nil
-                    && coordinator.verificationPanel.map { bounds.contains($0.frame) } == true,
-                    "Annotation moved the retained image back to the disconnected display")
+        guard let panel = coordinator.verificationPanel, let editor = coordinator.verificationEditor else {
+            throw ScrollUIFailure(description: "Missing fallback workspace")
+        }
+        try require(bounds.contains(panel.frame) && abs(panel.frame.midX - bounds.midX) < 1
+                    && abs(panel.frame.midY - bounds.midY) < 1, "Annotation did not center on the fallback display")
+        panel.setFrameOrigin(CGPoint(x: panel.frame.minX + 12, y: panel.frame.minY - 10))
+        let moved = panel.frame
+        editor.fitImage()
+        try require(panel.frame == moved, "Fitting a long image moved the annotation window")
     }
 
     @MainActor private static func verifyChangedLayoutPublication() async throws {

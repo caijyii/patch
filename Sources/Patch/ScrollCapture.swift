@@ -295,6 +295,8 @@ final class ScrollCaptureCoordinator: NSObject, NSWindowDelegate {
     private var inlineEditor: InlineAnnotationView?
     private var hudContent = ScrollHUDContent(frame: .zero)
     private var toolbar = SelectionToolbar(blendingMode: .behindWindow)
+    private let toolbarGrip = SelectionToolbarGrip(hint: L("拖动移动工具栏和预览 · 双击恢复自动定位"))
+    private var manualHUDTopLeft: CGPoint?
     private var previewMaterial = ToolbarMaterialView(role: .parameter, blendingMode: .behindWindow)
     private var previewView = ScrollPreviewView(frame: .zero)
     private var previewExpanded = true
@@ -340,6 +342,8 @@ final class ScrollCaptureCoordinator: NSObject, NSWindowDelegate {
         self.onReselect = onReselect
         self.onComplete = onComplete
         super.init()
+        toolbarGrip.onMove = { [weak self] point in self?.moveHUD(to: point) }
+        toolbarGrip.onDragEnd = { [weak self] in self?.refreshHUD() }
     }
 
     func start(region: CaptureRegion, initialFrame: CGImage? = nil) {
@@ -382,6 +386,7 @@ final class ScrollCaptureCoordinator: NSObject, NSWindowDelegate {
         outline = nil
         region = nil
         scrollScreenAnchor = nil
+        manualHUDTopLeft = nil
         sourceDisplayChanged = false
         resourceLimit = nil
         fallbackHUDBounds = nil
@@ -477,8 +482,37 @@ final class ScrollCaptureCoordinator: NSObject, NSWindowDelegate {
         panel.orderFrontRegardless()
     }
 
+    private func hudBounds(for region: CaptureRegion) -> CGRect {
+        fallbackHUDBounds ?? NSScreen.screens.first { $0.frame == region.screenFrame }?.visibleFrame ?? region.screenFrame
+    }
+
+    private func moveHUD(to windowPoint: CGPoint?) {
+        guard let panel, let region, inlineEditor == nil, state != .finishing, state != .reselecting else { return }
+        guard let windowPoint else {
+            manualHUDTopLeft = nil
+            refreshHUD()
+            return
+        }
+        // The grip supplies the toolbar's top-left in the moving panel's coordinates.
+        manualHUDTopLeft = panel.convertPoint(toScreen: windowPoint)
+        if mode.isAutomatic {
+            if state == .running {
+                // Keep the in-flight sample and the existing capture loop. The next
+                // iteration will sample manually without posting a scroll event.
+                switchToManual()
+            } else {
+                mode = .manual
+                refreshHUD()
+            }
+            return
+        }
+        if let frame = hudFrame(size: panel.frame.size, selection: region.rect, within: hudBounds(for: region)) {
+            panel.setFrameOrigin(frame.origin)
+        }
+    }
+
     private func refreshHUD() {
-        guard let panel, let region else { return }
+        guard let panel, let region, inlineEditor == nil else { return }
         toolbar.configure(forBackingScaleFactor: panel.backingScaleFactor)
         statusLabel.font = .systemFont(ofSize: toolbar.metrics.parameterSize, weight: .medium)
         dimensionsLabel.font = .monospacedDigitSystemFont(ofSize: toolbar.metrics.parameterSize, weight: .regular)
@@ -509,13 +543,13 @@ final class ScrollCaptureCoordinator: NSObject, NSWindowDelegate {
             : L("请先保存当前长图，再重新框选开始下一段；Esc 保留当前结果")
         dimensionsLabel.stringValue = hasFirstFrame ? "\(imageWidth) × \(imageHeight) px" : L("等待首帧")
         previewView.hasImage = hasFirstFrame
-        var actions: [NSView] = [upButton, downButton]
+        var actions: [NSView] = [toolbarGrip, upButton, downButton]
         if resourceLimit == nil && (state == .paused || (state == .running && mode.isAutomatic)) { actions.append(pauseButton) }
         actions += [previewButton]
         if onReselect != nil { actions.append(reselectButton) }
         actions += [annotateButton] + exportButtons + [cancelButton, finishButton]
         toolbar.rows = [actions, [statusLabel, dimensionsLabel]]
-        let available = fallbackHUDBounds ?? NSScreen.screens.first(where: { $0.frame == region.screenFrame })?.visibleFrame ?? region.screenFrame
+        let available = hudBounds(for: region)
         let controlsSize = toolbar.arrange(maxWidth: min(520, max(40, available.width - 24)))
         let width = max(controlsSize.width, min(320, available.width - 24))
         let size = CGSize(width: width,
@@ -524,8 +558,10 @@ final class ScrollCaptureCoordinator: NSObject, NSWindowDelegate {
             if previewExpanded { previewExpanded = false; refreshHUD(); return }
             return
         }
-        panel.setContentSize(frame.size)
-        panel.setFrameOrigin(frame.origin)
+        panel.setFrame(frame, display: false)
+        if manualHUDTopLeft != nil && !toolbarGrip.isDragging {
+            manualHUDTopLeft = CGPoint(x: frame.minX, y: frame.maxY)
+        }
         toolbar.frame = CGRect(x: 0, y: frame.height - controlsSize.height, width: frame.width, height: controlsSize.height)
         previewMaterial.isHidden = !previewExpanded
         previewMaterial.frame = CGRect(x: 0, y: 0, width: frame.width, height: 156)
@@ -537,14 +573,35 @@ final class ScrollCaptureCoordinator: NSObject, NSWindowDelegate {
         guard size.width <= bounds.width, size.height <= bounds.height else { return nil }
         let anchor = scrollScreenAnchor ?? CGPoint(x: selection.midX, y: selection.midY)
         let backingScale = panel?.backingScaleFactor ?? 1
-        let preferred = SelectionGeometry.toolbarFrame(selection: selection, size: size, within: bounds,
+        let preferred: CGRect
+        let alternatives: [CGPoint]
+        if let topLeft = manualHUDTopLeft {
+            let proposed = CGRect(x: topLeft.x, y: topLeft.y - size.height, width: size.width, height: size.height)
+            preferred = SelectionGeometry.pixelAlignedFrame(proposed, within: bounds, backingScaleFactor: backingScale)
+            // Don't pull the grip away from the pointer mid-drag. On release, move
+            // only as far as needed to leave the automatic scroll target exposed.
+            if toolbarGrip.isDragging || !preferred.contains(anchor) { return preferred }
+            let gap: CGFloat = 8
+            alternatives = [
+                CGPoint(x: anchor.x - gap - size.width, y: preferred.minY),
+                CGPoint(x: anchor.x + gap, y: preferred.minY),
+                CGPoint(x: preferred.minX, y: anchor.y - gap - size.height),
+                CGPoint(x: preferred.minX, y: anchor.y + gap)
+            ]
+        } else {
+            preferred = SelectionGeometry.toolbarFrame(selection: selection, size: size, within: bounds,
                                                        backingScaleFactor: backingScale)
-        if !preferred.contains(anchor) { return preferred }
-        let corners = [CGPoint(x: bounds.minX, y: bounds.minY), CGPoint(x: bounds.maxX - size.width, y: bounds.minY),
-                       CGPoint(x: bounds.minX, y: bounds.maxY - size.height),
-                       CGPoint(x: bounds.maxX - size.width, y: bounds.maxY - size.height)]
-        return corners.map { SelectionGeometry.pixelAlignedFrame(CGRect(origin: $0, size: size),
-            within: bounds, backingScaleFactor: backingScale) }.filter { !$0.contains(anchor) }.min {
+            if !preferred.contains(anchor) { return preferred }
+            alternatives = [
+                CGPoint(x: bounds.minX, y: bounds.minY),
+                CGPoint(x: bounds.maxX - size.width, y: bounds.minY),
+                CGPoint(x: bounds.minX, y: bounds.maxY - size.height),
+                CGPoint(x: bounds.maxX - size.width, y: bounds.maxY - size.height)
+            ]
+        }
+        return alternatives.map {
+            SelectionGeometry.pixelAlignedFrame(CGRect(origin: $0, size: size), within: bounds, backingScaleFactor: backingScale)
+        }.filter { !$0.contains(anchor) }.min {
             hypot($0.minX - preferred.minX, $0.minY - preferred.minY)
                 < hypot($1.minX - preferred.minX, $1.minY - preferred.minY)
         }
@@ -624,11 +681,16 @@ final class ScrollCaptureCoordinator: NSObject, NSWindowDelegate {
         run = UUID()
         task?.cancel()
         task = nil
+        switchToManual()
+        return true
+    }
+
+    private func switchToManual() {
         mode = .manual
         hasPostedAutomaticScroll = false
+        lastPostedScrollAnchor = nil
         duplicateCount = 0
         setStatus(L("自动已暂停 · 可手动滚动"))
-        return true
     }
 
     private func beginCapture() {
@@ -686,10 +748,12 @@ final class ScrollCaptureCoordinator: NSObject, NSWindowDelegate {
                             return
                         }
                     }
-                    try await Task.sleep(nanoseconds: requestedMode.isAutomatic ? 250_000_000 : 350_000_000)
+                    // Keep the idle rate low without making every manual scroll pay the idle delay.
+                    let manualDelay = self.duplicateCount >= 3 ? 350 : 120
+                    try await Task.sleep(for: .milliseconds(requestedMode.isAutomatic ? 250 : manualDelay))
                     guard let frame = try await self.stableFrame(region: region, automatic: requestedMode.isAutomatic,
                                                                  token: token, operation: operation) else {
-                        if requestedMode.isAutomatic {
+                        if requestedMode.isAutomatic && self.mode.isAutomatic {
                             self.waitForOverlap(L("画面未稳定 · 可手动滚动"))
                         }
                         continue
@@ -745,7 +809,7 @@ final class ScrollCaptureCoordinator: NSObject, NSWindowDelegate {
                              token: UUID, operation: UUID) async throws -> CGImage? {
         let attempts = automatic ? 9 : 4
         var lastSample: [UInt8]?
-        for _ in 0..<attempts {
+        for attempt in 0..<attempts {
             try Task.checkCancellation()
             guard isCapturing(token: token, operation: operation) else { throw CancellationError() }
             guard checkScrollLock() else { throw CancellationError() }
@@ -769,7 +833,9 @@ final class ScrollCaptureCoordinator: NSObject, NSWindowDelegate {
                 if Double(difference) / Double(40 * 40 * 3 * 255) < 0.006 { return frame }
             }
             lastSample = sample
-            try await Task.sleep(nanoseconds: 140_000_000)
+            if attempt + 1 < attempts {
+                try await Task.sleep(for: .milliseconds(automatic ? 140 : 80))
+            }
         }
         if !automatic, state != .recovering { setStatus(L("滚动一小段后稍停")) }
         return nil
@@ -957,12 +1023,9 @@ final class ScrollCaptureCoordinator: NSObject, NSWindowDelegate {
         panel.isAnnotating = true
         panel.hasShadow = true
         // Reuse the current floating panel on the capture's display.
-        let visible = fallbackHUDBounds
-            ?? NSScreen.screens.first { $0.frame == region.screenFrame }?.visibleFrame ?? region.screenFrame
+        let visible = hudBounds(for: region)
         let available = visible.insetBy(dx: 24, dy: 24)
-        let size = editor.preferredWindowSize(maximum: available.size, backingScaleFactor: panel.backingScaleFactor)
-        let frame = CGRect(x: available.midX - size.width / 2, y: available.midY - size.height / 2,
-                           width: size.width, height: size.height)
+        let frame = editor.initialWindowFrame(in: available, backingScaleFactor: panel.backingScaleFactor)
         panel.setFrame(frame, display: false)
         editor.frame = CGRect(origin: .zero, size: frame.size)
         editor.autoresizingMask = [.width, .height]
